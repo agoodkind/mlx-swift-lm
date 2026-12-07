@@ -392,6 +392,7 @@ public func gatedDeltaUpdate(
         state = state.asType(.float32)
     }
 
+    let isCPU = Device.defaultDevice().deviceType == .cpu
     // The fused kernel distributes Dk over exactly 32 simd lanes
     // (`n_per_t = Dk / 32`, integer-truncating). A key head dim that is not a
     // multiple of 32 would silently drop its trailing `Dk % 32` state
@@ -406,10 +407,10 @@ public func gatedDeltaUpdate(
     //
     // The MLXFast kernel has a gradient and is faster than both, so the
     // layouts it supports take it in training and in inference.
-    if hasFastGatedDelta(q: q, v: v, mask: mask) {
+    if !isCPU, hasFastGatedDelta(q: q, v: v, mask: mask) {
         return fastGatedDelta(q: q, k: k, v: v, g: g, beta: beta, state: state)
     }
-    if useKernel, GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0 {
+    if !isCPU, useKernel, GatedDeltaKernelManager.shared.kernel != nil, Dk % 32 == 0 {
         return gatedDeltaKernel(q: q, k: k, v: v, g: g, beta: beta, state: state, mask: mask)
     }
 

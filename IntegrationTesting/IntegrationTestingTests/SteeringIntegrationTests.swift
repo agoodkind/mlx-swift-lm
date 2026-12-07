@@ -28,7 +28,7 @@ extension ModelLoadingSuite.SteeringIntegrationTests {
         var successorText = ""
         for try await event in stream {
             switch event {
-            case .chunk(let text):
+            case .chunk(let text, _, _):
                 if !applied.isEmpty { successorText += text }
                 if accepted == nil {
                     accepted = try session.steer(

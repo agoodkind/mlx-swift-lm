@@ -123,7 +123,7 @@ let stream = try await container.generate(
 )
 
 for await event in stream {
-    if case .chunk(let text) = event {
+    if case .chunk(let text, _, _) = event {
         print(text, terminator: "")
     }
 }

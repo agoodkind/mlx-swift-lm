@@ -94,7 +94,7 @@ private func swiglu(_ xLinear: MLXArray, _ xGlu: MLXArray, alpha: Float = 1.702,
     return outGlu * (xLinear + 1)
 }
 
-private let compiledSwiglu: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+private let compiledSwiglu: @Sendable (MLXArray, MLXArray) -> MLXArray = MLXLMCommon.compile(
     shapeless: true
 ) { xLinear, xGlu in
     swiglu(xLinear, xGlu)
@@ -359,7 +359,7 @@ class GPTOSSTransformerBlock: Module {
     }
 }
 
-public class GPTOSSModelInner: Module {
+public class GPTOSSModelInner: Module, LayerPartitionable, StreamableMoE {
     @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
     @ModuleInfo(key: "norm") var norm: RMSNorm
     let layerTypes: [String]
@@ -367,6 +367,11 @@ public class GPTOSSModelInner: Module {
     let windowSize: Int
     let slidingAttentionIndex: Int
     let fullAttentionIndex: Int
+
+    // LayerPartitionable
+    public var gpuLayerCount: Int?
+    public var streamExperts: Bool = false
+    public var totalLayerCount: Int { layers.count }
 
     public init(_ config: GPTOSSConfiguration) {
         _embedTokens.wrappedValue = Embedding(
@@ -431,7 +436,9 @@ public class GPTOSSModelInner: Module {
                 maskMode = slidingMask!
             }
 
-            x = layer(x, mask: maskMode, cache: cache[i])
+            x = partitionedLayerCall(index: i, gpuLayerCount: gpuLayerCount, stream: streamExperts) {
+                layer(x, mask: maskMode, cache: cache[i])
+            }
         }
 
         x = norm(x)

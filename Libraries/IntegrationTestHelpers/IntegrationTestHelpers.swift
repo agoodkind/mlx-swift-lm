@@ -406,7 +406,7 @@ public enum ChatSessionTests {
             to: "What is the weather in San Francisco?", images: [], videos: [])
         {
             switch generation {
-            case .chunk(let text):
+            case .chunk(let text, _, _):
                 print(text, terminator: "")
                 responseText += text
             case .reasoning:
@@ -494,7 +494,7 @@ public enum ChatSessionTests {
                 id: call.id)
         ]) {
             switch generation {
-            case .chunk(let text):
+            case .chunk(let text, _, _):
                 followUpText += text
             case .reasoning, .steering:
                 break
@@ -1250,7 +1250,7 @@ public enum ToolCallTests {
             var toolCalls: [ToolCall] = []
             for try await generation in stream {
                 switch generation {
-                case .chunk(let chunk):
+                case .chunk(let chunk, _, _):
                     text += chunk
                 case .reasoning, .steering:
                     break

@@ -130,7 +130,7 @@ let stream = try await modelContainer.generate(input: lmInput, parameters: param
 ```swift
 for await generation in stream {
     switch generation {
-    case .chunk(let text):
+    case .chunk(let text, _, _):
         print(text, terminator: "")
 
     case .toolCall(let toolCall):
@@ -288,7 +288,7 @@ var detectedToolCall: ToolCall?
 
 for try await generation in session.streamDetails(to: "What's the weather?", images: [], videos: []) {
     switch generation {
-    case .chunk(let text):
+    case .chunk(let text, _, _):
         responseText += text
     case .toolCall(let toolCall):
         detectedToolCall = toolCall

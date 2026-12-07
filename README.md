@@ -7,11 +7,6 @@ MLX Swift LM is a Swift package to build tools and applications with large langu
 > to decouple from tokenizer and downloader packages some breaking
 > changes were introduced. See [upgrading documentation](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/upgrade) for detailed instructions on upgrading.
 
-> [!IMPORTANT]
-> We use `swift-format` to keep the code formatting consistent.  CI has this pinned to `603.0.0` right now. 
-
-[View Current Release Planning](https://github.com/ml-explore/mlx-swift-lm/issues?q=is%3Aissue+is%3Aopen+label%3Arelease-planning) and read about [Contributing](#contributing).
-
 Some key features include:
 
 - Model loading with integrations for a variety of tokenizer and model downloading packages.
@@ -41,11 +36,7 @@ This package integrates with a variety of tokenizer and downloader packages thro
 
 See documentation on [how to integrate mlx-swift-lm and downloaders/tokenizers](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using).
 
-> [!NOTE]
-> If the documentation link shows a 404, view the
-> [source](https://github.com/ml-explore/mlx-swift-lm/blob/main/Libraries/MLXLMCommon/Documentation.docc/using.md).
-
-## Installation
+### Installation
 
 Add the core package to your `Package.swift`:
 
@@ -53,49 +44,72 @@ Add the core package to your `Package.swift`:
 .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")),
 ```
 
-Then chose an [integration package for downloaders and tokenizers](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using#Integration-Packages).
+Then chose one of the methods below to select download and tokenizer implementations.
 
-> [!NOTE]
-> If the documentation link shows a 404, view the
-> [source](https://github.com/ml-explore/mlx-swift-lm/blob/main/Libraries/MLXLMCommon/Documentation.docc/using.md).
+### Method 1: Integration Packages
 
+Then add your preferred tokenizer and downloader integrations, see [how to integrate mlx-swift-lm and downloaders/tokenizers](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using#Integration-Packages):
+
+```swift
+.package(url: "https://github.com/DePasqualeOrg/swift-tokenizers-mlx", from: "0.1.0"),
+.package(url: "https://github.com/DePasqualeOrg/swift-hf-api-mlx", from: "0.1.0"),
+```
+
+And add the libraries to your target:
+
+```swift
+.target(
+    name: "YourTargetName",
+    dependencies: [
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
+        .product(name: "MLXLMTokenizers", package: "swift-tokenizers-mlx"),
+        .product(name: "MLXLMHuggingFace", package: "swift-hf-api-mlx"),
+    ]),
+```
+
+### Method 2: Macros
+
+This preserves parity with mlx-swift-lm 2.x.  Simply reference the huggingface packages and use the `MLXHuggingFace` macros to adapt the APIs.  [Read more here](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using#MLXHuggingFace-Macros).
+
+Add these to your dependencies:
+
+```swift
+.package(url: "https://github.com/huggingface/swift-huggingface", upToNextMajor(from: "0.9.0")),
+.package(url: "https://github.com/huggingface/swift-transformers", upToNextMajor(from: "1.3.0")),
+```
+
+And add the libraries to your target:
+
+```swift
+.target(
+    name: "YourTargetName",
+    dependencies: [
+        .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
+        .product(name: "MLXLLM", package: "mlx-swift-lm"),
+        .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
+        .product(name: "HuggingFace", package: "swift-huggingface"),
+        .product(name: "Tokenizers", package: "swift-transformers"),
+    ]),
+```
 
 ## Quick Start
 
-See also [MLXLMCommon](Libraries/MLXLMCommon). The simplest way to get started is using the `MLXHuggingFace` macros, which provide a default Hugging Face downloader and tokenizer integration.
+You can get started with a wide variety of open-weights LLMs and VLMs using this simplified API (for more details, see  [MLXLMCommon](Libraries/MLXLMCommon)):
 
-## Package.swift
-
-```swift
-dependencies: [
-    .package(url: "https://github.com/ml-explore/mlx-swift-lm", .upToNextMinor(from: "3.32.3")),
-    .package(url: "https://github.com/huggingface/swift-huggingface", from: "0.9.0"),
-    .package(url: "https://github.com/huggingface/swift-transformers", from: "1.3.0"),
-],
-targets: [
-    .target(
-        name: "YourTargetName",
-        dependencies: [
-            .product(name: "MLXLLM", package: "mlx-swift-lm"),
-            .product(name: "MLXLMCommon", package: "mlx-swift-lm"),
-            .product(name: "MLXHuggingFace", package: "mlx-swift-lm"),
-            .product(name: "HuggingFace", package: "swift-huggingface"),
-            .product(name: "Tokenizers", package: "swift-transformers"),
-        ]),
-]
-```
-
-## Usage
+If using the [integration macros](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using#MLXHuggingFace-Macros), you can get started with code like this:
 
 ```swift
 import MLXLLM
 import MLXLMCommon
 import MLXHuggingFace
+
 import HuggingFace
 import Tokenizers
 
+let modelConfiguration = LLMRegistry.gemma3_1B_qat_4bit
+
 let model = try await #huggingFaceLoadModelContainer(
-    configuration: LLMRegistry.gemma3_1B_qat_4bit
+    configuration: modelConfiguration
 )
 
 let session = ChatSession(model)
@@ -103,53 +117,56 @@ print(try await session.respond(to: "What are two things to see in San Francisco
 print(try await session.respond(to: "How about a great place to eat?"))
 ```
 
-For alternative integration approaches (custom downloaders, alternative tokenizer packages, local-only weights), see the [using documentation](Libraries/MLXLMCommon/Documentation.docc/using.md).
+Using the [adapter packages](https://swiftpackageindex.com/ml-explore/mlx-swift-lm/main/documentation/mlxlmcommon/using#Integration-Packages) you would have similar code -- replace the imports and the load line.
 
-## `FoundationModels` integration
-
-`MLXFoundationModels` is a bridge between MLX models and Apple's `FoundationModels` framework: build an `MLXLanguageModel`, pass it to `LanguageModelSession`, and generate through the standard `FoundationModels` API. Requires the macOS/iOS/visionOS 27.0 SDK.
+For example, loading from a local directory using the [DePasqualeOrg/swift-tokenizers-mlx](https://github.com/DePasqualeOrg/swift-tokenizers-mlx):
 
 ```swift
-import Foundation
-import FoundationModels
-import HuggingFace
-import MLXFoundationModels
-import MLXHuggingFace
 import MLXLLM
-import MLXLMCommon
-import Tokenizers
+import MLXLMTokenizers
 
-@available(iOS 26.0, macOS 26.0, visionOS 26.0, *)
-@Generable
-struct Recommendation {
-    let attraction: String
-    let neighborhood: String
-    let tip: String
-}
-
-if #available(iOS 27.0, macOS 27.0, visionOS 27.0, *) {
-    let model = #huggingFaceLanguageModel(
-        configuration: LLMRegistry.gemma3_1B_qat_4bit,
-        capabilities: [.guidedGeneration])
-    let session = LanguageModelSession(model: model)
-
-    let recommendation = try await session.respond(
-        to: "Recommend one thing to do in Chicago.",
-        generating: Recommendation.self)
-    print(recommendation.content)
-    // Recommendation(
-    //     attraction: "Art Institute of Chicago",
-    //     neighborhood: "Loop",
-    //     tip: "Admire Seurat's Sunday on La Grande Jatte up close.")
-}
+let modelDirectory = URL(filePath: "/path/to/model")
+let container = try await loadModelContainer(
+    from: modelDirectory,
+    using: TokenizersLoader()
+)
 ```
 
-Here, we combine `MLXFoundationModels` with [`MLXGuidedGeneration`](Libraries/MLXGuidedGeneration/README.md) by requesting a `@Generable` type: the response is grammar-constrained to that type's schema. `MLXGuidedGeneration` is a standalone primitive that constrains any MLX model's output to a schema.
+## Performance
 
-Other capabilities include `.vision`, `.toolCalling`, and `.reasoning`. See [Libraries/MLXFoundationModels](Libraries/MLXFoundationModels/README.md) for the full capability set, custom weights and loaders, and more information about using MLXFoundationModels.
+Benchmarks run on a **MacBook Pro M5 Pro, 64 GB unified memory** using the built-in automated profiler (`run_benchmark.sh → Test 1`).
 
-## Contributing
+### DeepSeek-V4-Flash (126 GB, Q3-mixed-gs128-affine)
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for how to build, test, and submit changes.
+Model: [`Thump604/DeepSeek-V4-Flash-MLX-Q3-mixed-gs128-affine`](https://huggingface.co/Thump604/DeepSeek-V4-Flash-MLX-Q3-mixed-gs128-affine)
 
-Smaller, focused PRs are easier and quicker to review. Sometimes larger PRs can't be helped. If you want to discuss, feel free to open an issue or ask questions in a PR. If responses are slow, feel free to @ `davidkoski` - there is a lot of activity and it probably just got past me. I will do my best to respond!
+> Dense/Vanilla and TurboQuant (non-SSD) configurations are skipped automatically — the 126 GB model exceeds available physical RAM and would cause system instability.
+
+| Configuration | Context | TTFT | Speed | GPU Alloc (virtual) | GPU InUse peak (physical) |
+|---|---|---|---|---|---|
+| SSD Stream | 512 | 6.80 s | 4.65 tok/s | 28.4 GB | 16.7 GB |
+| SSD Stream | 40,000 | 565 s | 0.32 tok/s | 60.5 GB | 12.5 GB |
+| **SSD + TurboQuant** | **512** | **6.35 s** | **4.78 tok/s** | **29.5 GB** | **16.8 GB** |
+| **SSD + TurboQuant** | **40,000** | **364 s** | **4.16 tok/s** | **40.6 GB** | **16.8 GB** |
+| SSD + 16-Worker Prefetch | 512 | 5.84 s | 4.43 tok/s | 29.3 GB | 16.6 GB |
+| SSD + 16-Worker Prefetch | 40,000 | 566 s | 0.32 tok/s | 60.9 GB | 13.6 GB |
+
+**Key findings:**
+- **SSD + TurboQuant is the clear winner** — 4.2 tok/s at 40K context vs 0.32 tok/s for baseline SSD Stream (13× faster), and 36% lower GPU virtual allocation (40.6 GB vs 60.5 GB).
+- **GPU InUse (physical RAM)** is the peak physical RAM high-water mark, sampled every 0.5 s during prefill + generation. GPU Alloc is the total virtual GPU address space including SSD-backed pages — the true memory demand.
+- At 512-token context all three SSD configurations perform similarly (~4.4–4.8 tok/s). TurboQuant's advantage emerges strongly at long context where KV cache compression matters most.
+
+### Running the Benchmark Yourself
+
+```bash
+# Build the release binary first
+swift build -c release
+
+# Launch the interactive benchmark suite
+./run_benchmark.sh
+# → Select: 1) Test 1: Automated Context & Memory Profile
+# → Select: 11) Thump604/DeepSeek-V4-Flash-MLX-Q3-mixed-gs128-affine
+# → Context lengths: 512,40000
+```
+
+Results are saved to `docs/profiling/profiling_results_<hostname>.md`.

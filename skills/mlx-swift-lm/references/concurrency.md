@@ -190,7 +190,7 @@ let stream = try generate(
 
 for await generation in stream {
     switch generation {
-    case .chunk(let text): print(text)
+    case .chunk(let text, _, _): print(text)
     case .info(let info): print(info.tokensPerSecond)
     case .toolCall(let call): handleTool(call)
     }

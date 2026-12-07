@@ -418,7 +418,7 @@ let lmInput = try await modelContainer.prepare(
 
 let stream = try await modelContainer.generate(input: lmInput, parameters: parameters)
 for await event in stream {
-    if case let .chunk(text) = event {
+    if case let .chunk(text, _, _) = event {
         print(text, terminator: "")
     }
 }

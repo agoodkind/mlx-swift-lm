@@ -322,8 +322,6 @@ public func resolve(
         tokenizerDirectory: tokenizerDirectory)
 }
 
-// MARK: - LLM Model Loading Free Functions -- implied ModelFactory
-
 /// Load a model given a ``ModelConfiguration``, downloading via a ``Downloader``.
 ///
 /// Returns a ``ModelContext`` holding the model and tokenizer without
@@ -591,7 +589,7 @@ private func load<R>(loader: (any ModelFactory) async throws -> sending R) async
 /// ## See Also
 /// - ``ModelFactoryRegistry``
 public protocol ModelFactoryTrampoline {
-    static func modelFactory() -> (any GenericModelFactory<ModelContext, ModelContainer>)?
+    static func modelFactory() -> (any ModelFactory)?
 }
 
 /// Registry of ``ModelFactory`` trampolines.
@@ -618,13 +616,11 @@ final public class ModelFactoryRegistry: @unchecked Sendable {
     private init() {
         self.trampolines = [
             {
-                (NSClassFromString("MLXVLM.TrampolineModelFactory")
-                    as? any ModelFactoryTrampoline.Type)?
+                (NSClassFromString("MLXLLM.TrampolineModelFactory") as? ModelFactoryTrampoline.Type)?
                     .modelFactory()
             },
             {
-                (NSClassFromString("MLXLLM.TrampolineModelFactory")
-                    as? any ModelFactoryTrampoline.Type)?
+                (NSClassFromString("MLXVLM.TrampolineModelFactory") as? ModelFactoryTrampoline.Type)?
                     .modelFactory()
             },
         ]

@@ -63,6 +63,10 @@ public enum LLMTypeRegistry {
         "gemma4": create(Gemma4Configuration.self, Gemma4Model.init),
         "gemma4_unified": create(Gemma4Configuration.self, Gemma4Model.init),
         "gemma4_text": create(Gemma4TextConfiguration.self, Gemma4TextModel.init),
+        "gemma4_assistant": { data in
+            let fullConfig = try JSONDecoder.json5().decode(Gemma4Configuration.self, from: data)
+            return Gemma4AssistantModel(fullConfig)
+        },
         "qwen2": create(Qwen2Configuration.self, Qwen2Model.init),
         "qwen3": createQwen3CompatibleModel,
         "qwen3_moe": create(Qwen3MoEConfiguration.self, Qwen3MoEModel.init),
@@ -82,6 +86,7 @@ public enum LLMTypeRegistry {
         "internlm2": create(InternLM2Configuration.self, InternLM2Model.init),
         "deepseek_v2": create(DeepseekV2Configuration.self, DeepseekV2Model.init),
         "deepseek_v3": create(DeepseekV3Configuration.self, DeepseekV3Model.init),
+        "deepseek_v4": create(DeepseekV4Configuration.self, DeepseekV4Model.init),
         "granite": create(GraniteConfiguration.self, GraniteModel.init),
         "helium": create(HeliumConfiguration.self, HeliumModel.init),
         "granitemoehybrid": create(
@@ -113,9 +118,28 @@ public enum LLMTypeRegistry {
         "nemotron_h": create(NemotronHConfiguration.self, NemotronHModel.init),
         "nemotron_h_puzzle": create(NemotronHConfiguration.self, NemotronHModel.init),
         "afmoe": create(AfMoEConfiguration.self, AfMoEModel.init),
-        "jamba": create(JambaConfiguration.self, JambaModel.init),
-        "mamba2": create(Mamba2Configuration.self, Mamba2Model.init),
-        "mistral3": create(Mistral3TextConfiguration.self, Mistral3TextModel.init),
+        "jamba_3b": create(JambaConfiguration.self, JambaModel.init),
+        // "mistral3" is the outer model_type for two distinct text architectures:
+        //   • text_config.model_type == "ministral3"  →  dense 8B (Mistral3TextModel)
+        //   • text_config.model_type == "mistral4"    →  119B MoE + MLA (Mistral4Model)
+        "mistral3": { data in
+            struct InnerType: Decodable {
+                struct TextConfig: Decodable {
+                    let modelType: String?
+                    enum CodingKeys: String, CodingKey { case modelType = "model_type" }
+                }
+                let textConfig: TextConfig?
+                enum CodingKeys: String, CodingKey { case textConfig = "text_config" }
+            }
+            let probe = try JSONDecoder().decode(InnerType.self, from: data)
+            if probe.textConfig?.modelType == "mistral4" {
+                let config = try JSONDecoder.json5().decode(Mistral4Configuration.self, from: data)
+                return Mistral4Model(config)
+            } else {
+                let config = try JSONDecoder.json5().decode(Mistral3TextConfiguration.self, from: data)
+                return Mistral3TextModel(config)
+            }
+        },
         "apertus": create(ApertusConfiguration.self, ApertusModel.init),
         "hunyuan_v1_dense": create(HunyuanConfiguration.self, HunyuanModel.init),
         "nemotron_labs_diffusion": create(
@@ -243,13 +267,29 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
     static public let gemma4_e4b_it_4bit = ModelConfiguration(
         id: "mlx-community/gemma-4-e4b-it-4bit",
         defaultPrompt: "What is the difference between a fruit and a vegetable?",
-        extraEOSTokens: ["<turn|>"]
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
     )
 
     static public let gemma4_e2b_it_4bit = ModelConfiguration(
         id: "mlx-community/gemma-4-e2b-it-4bit",
         defaultPrompt: "What is the difference between a fruit and a vegetable?",
-        extraEOSTokens: ["<turn|>"]
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
+    )
+
+    static public let gemma4_26BA4B_it_4bit = ModelConfiguration(
+        id: "mlx-community/gemma-4-26b-a4b-it-4bit",
+        defaultPrompt: "What is the difference between a fruit and a vegetable?",
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
+    )
+
+    static public let gemma4_31B_it_4bit = ModelConfiguration(
+        id: "mlx-community/gemma-4-31b-it-4bit",
+        defaultPrompt: "What is the difference between a fruit and a vegetable?",
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
     )
 
     static public let translategemma_4b_it_4bit = ModelConfiguration(
@@ -601,16 +641,8 @@ public class LLMRegistry: AbstractModelRegistry, @unchecked Sendable {
             gemma3n_E2B_it_lm_4bit,
             gemma4_e4b_it_4bit,
             gemma4_e2b_it_4bit,
-            translategemma_4b_it_4bit,
-            translategemma_4b_it_8bit,
-            translategemma_12b_it_4bit,
-            translategemma_12b_it_8bit,
-            translategemma_27b_it_4bit,
-            translategemma_27b_it_8bit,
-            hunyuan_mt_7b_4bit,
-            hunyuan_mt_7b_8bit,
-            hy_mt2_7b_4bit,
-            hy_mt2_7b_8bit,
+            gemma4_26BA4B_it_4bit,
+            gemma4_31B_it_4bit,
             granite3_3_2b_4bit,
             granite_4_0_h_tiny_4bit_dwq,
             helium_1_2b_4bit,
@@ -716,7 +748,6 @@ private struct LLMUserInputProcessor: UserInputProcessor {
 ///     configuration: LLMRegistry.llama3_8B_4bit)
 /// ```
 public final class LLMModelFactory: GenericModelFactory {
-
     public typealias ContextType = ModelContext
     public typealias ContainerType = ModelContainer
 
@@ -803,6 +834,7 @@ public final class LLMModelFactory: GenericModelFactory {
 
         // Build a ModelConfiguration with loaded EOS token IDs and tool call format
         var mutableConfiguration = configuration
+        eosTokenIds.formUnion(configuration.eosTokenIds)
         mutableConfiguration.eosTokenIds = eosTokenIds
         mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
         if mutableConfiguration.generationConfig == nil {
@@ -834,6 +866,7 @@ public final class LLMModelFactory: GenericModelFactory {
         try await loadWeights(
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
+            lazyLoad: configuration.lazyLoad,
             weightFileSelection: configuration.weightFileSelection,
             excludedComponents: configuration.excludedComponents)
 
@@ -864,7 +897,8 @@ public final class LLMModelFactory: GenericModelFactory {
             toolCallFormat: mutableConfiguration.toolCallFormat,
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig)
+            generationConfig: mutableConfiguration.generationConfig,
+            lazyLoad: configuration.lazyLoad)
 
         let processor = LLMUserInputProcessor(
             tokenizer: tokenizer, configuration: modelConfig,

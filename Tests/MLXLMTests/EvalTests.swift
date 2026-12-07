@@ -298,7 +298,11 @@ public class EvalTests: XCTestCase {
             var tokens: [Int] = []
             while let token = iterator.next() {
                 tokens.append(token)
-                if logProbabilities == nil { XCTAssertNil(iterator.lastLogProbabilities) }
+                if logProbabilities == nil {
+                    let probabilities = try XCTUnwrap(iterator.lastLogProbabilities).materialize()
+                    XCTAssertEqual(probabilities.chosen.token, token)
+                    XCTAssertTrue(probabilities.topLogProbabilities.isEmpty)
+                }
             }
             return tokens
         }

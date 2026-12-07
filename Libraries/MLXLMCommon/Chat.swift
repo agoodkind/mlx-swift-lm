@@ -34,6 +34,49 @@ public enum Chat {
         /// Array of audio data associated with the message.
         public var audios: [UserInput.Audio]
 
+        public var audio: [UserInput.Audio] {
+            get { audios }
+            set { audios = newValue }
+        }
+
+        private var legacyToolCalls: [[String: any Sendable]]?
+
+        public var toolCalls: [[String: any Sendable]]? {
+            get { legacyToolCalls ?? tool?.calls?.map(Self.rawToolCall) }
+            set {
+                legacyToolCalls = newValue
+                tool = nil
+            }
+        }
+
+        public var toolCallId: String? {
+            get {
+                guard case .result(let id, _) = tool?.storage else { return nil }
+                return id
+            }
+            set {
+                let name: String?
+                if case .result(_, let existingName) = tool?.storage {
+                    name = existingName
+                } else {
+                    name = nil
+                }
+                tool = Tool(storage: .result(id: newValue, name: name))
+            }
+        }
+
+        fileprivate static func rawToolCall(_ call: ToolCall) -> [String: any Sendable] {
+            var entry: [String: any Sendable] = [
+                "type": "function",
+                "function": [
+                    "name": call.function.name,
+                    "arguments": call.function.argumentsObject,
+                ] as [String: any Sendable],
+            ]
+            if let id = call.id { entry["id"] = id }
+            return entry
+        }
+
         /// Tool-call metadata associated with this message.
         public var tool: Tool?
 
@@ -73,40 +116,64 @@ public enum Chat {
             images: [UserInput.Image] = [],
             videos: [UserInput.Video] = [],
             audios: [UserInput.Audio] = [],
-            tool: Tool? = nil
+            audio: [UserInput.Audio] = [],
+            tool: Tool? = nil,
+            toolCalls: [[String: any Sendable]]? = nil,
+            toolCallId: String? = nil
         ) {
             self.role = role
             self.content = content
             self.images = images
             self.videos = videos
-            self.audios = audios
-            self.tool = tool
+            self.audios = audios + audio
+            self.tool = tool ?? toolCallId.map { .result(id: $0) }
+            self.legacyToolCalls = toolCalls
         }
 
         public static func system(
-            _ content: String, images: [UserInput.Image] = [], videos: [UserInput.Video] = []
+            _ content: String, images: [UserInput.Image] = [], videos: [UserInput.Video] = [],
+            audios: [UserInput.Audio] = [], audio: [UserInput.Audio] = []
         ) -> Self {
-            Self(role: .system, content: content, images: images, videos: videos)
+            Self(
+                role: .system, content: content, images: images, videos: videos,
+                audios: audios + audio)
         }
 
         public static func assistant(
             _ content: String,
             images: [UserInput.Image] = [],
             videos: [UserInput.Video] = [],
+            audios: [UserInput.Audio] = [], audio: [UserInput.Audio] = [],
             toolCalls: [ToolCall]? = nil
         ) -> Self {
             Self(
                 role: .assistant, content: content, images: images, videos: videos,
-                tool: toolCalls.map { .calls($0) })
+                audios: audios + audio, tool: toolCalls.map { .calls($0) })
         }
 
         public static func user(
             _ content: String,
             images: [UserInput.Image] = [],
             videos: [UserInput.Video] = [],
-            audios: [UserInput.Audio] = []
+            audios: [UserInput.Audio] = [], audio: [UserInput.Audio] = []
         ) -> Self {
-            Self(role: .user, content: content, images: images, videos: videos, audios: audios)
+            Self(
+                role: .user, content: content, images: images, videos: videos,
+                audios: audios + audio)
+        }
+
+        @_disfavoredOverload
+        public static func assistant(
+            _ content: String, images: [UserInput.Image] = [], videos: [UserInput.Video] = [],
+            audio: [UserInput.Audio] = [], toolCalls: [[String: any Sendable]]?
+        ) -> Self {
+            Self(
+                role: .assistant, content: content, images: images, videos: videos,
+                audio: audio, toolCalls: toolCalls)
+        }
+
+        public static func tool(_ content: String, toolCallId: String?) -> Self {
+            tool(content, id: toolCallId)
         }
 
         public static func tool(
@@ -179,24 +246,12 @@ extension MessageGenerator {
     public func addToolMetadata(to dictionary: inout Message, for message: Chat.Message) {
         switch message.tool?.storage {
         case .calls(let calls):
-            dictionary["tool_calls"] = calls.map { toolCall -> [String: any Sendable] in
-                var entry: [String: any Sendable] = [
-                    "type": "function",
-                    "function": [
-                        "name": toolCall.function.name,
-                        "arguments": toolCall.function.argumentsObject,
-                    ] as [String: any Sendable],
-                ]
-                if let id = toolCall.id {
-                    entry["id"] = id
-                }
-                return entry
-            }
+            dictionary["tool_calls"] = calls.map(Chat.Message.rawToolCall)
         case .result(let id, let name):
             if let id { dictionary["tool_call_id"] = id }
             if let name { dictionary["name"] = name }
         case nil:
-            break
+            if let calls = message.toolCalls { dictionary["tool_calls"] = calls }
         }
     }
 

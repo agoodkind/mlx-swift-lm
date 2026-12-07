@@ -161,7 +161,10 @@ final class TokenLoopHandlerTests: XCTestCase {
             case .probability(let value): observedTokens.append(value.chosen.token)
             case .generation(let generation):
                 switch generation {
-                case .chunk(let text): response += text
+                case .chunk(let text, let token, let logProbability):
+                    XCTAssertEqual(token, observedTokens.last)
+                    XCTAssertEqual(Double(logProbability), -log(Double(256)), accuracy: 1e-5)
+                    response += text
                 case .reasoning: XCTFail("no reasoning protocol is configured")
                 case .toolCall(let call): calls.append(call.function)
                 case .rejectedToolCall: XCTFail("valid tool call was rejected")

@@ -3,7 +3,7 @@
 import Foundation
 import MLX
 import MLXLMCommon
-import MLXNN
+import MLXLLM
 
 public enum VLMError: LocalizedError, Equatable {
     case imageRequired
@@ -103,6 +103,7 @@ public enum VLMTypeRegistry {
         "gemma4_unified": create(Gemma4UnifiedConfiguration.self, Gemma4Unified.init),
         "diffusion_gemma": create(DiffusionGemmaVLMConfiguration.self, DiffusionGemma.init),
         "smolvlm": create(SmolVLM2Configuration.self, SmolVLM2.init),
+        // TODO: see if we can make it work with fastvlm rather than llava_qwen2
         "fastvlm": create(FastVLMConfiguration.self, FastVLM.init),
         "llava_qwen2": create(FastVLMConfiguration.self, FastVLM.init),
         "pixtral": create(PixtralConfiguration.self, PixtralVLM.init),
@@ -242,25 +243,29 @@ public class VLMRegistry: AbstractModelRegistry, @unchecked Sendable {
     static public let gemma4_E2B_it_4bit = ModelConfiguration(
         id: "mlx-community/gemma-4-e2b-it-4bit",
         defaultPrompt: "Describe the image in English",
-        extraEOSTokens: ["<turn|>"]
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
     )
 
     static public let gemma4_E4B_it_4bit = ModelConfiguration(
         id: "mlx-community/gemma-4-e4b-it-4bit",
         defaultPrompt: "Describe the image in English",
-        extraEOSTokens: ["<turn|>"]
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
     )
 
     static public let gemma4_31B_it_4bit = ModelConfiguration(
         id: "mlx-community/gemma-4-31b-it-4bit",
         defaultPrompt: "Describe the image in English",
-        extraEOSTokens: ["<turn|>"]
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
     )
 
     static public let gemma4_26BA4B_it_4bit = ModelConfiguration(
         id: "mlx-community/gemma-4-26b-a4b-it-4bit",
         defaultPrompt: "Describe the image in English",
-        extraEOSTokens: ["<turn|>"]
+        extraEOSTokens: ["<turn|>", "<pad>"],
+        eosTokenIds: [0]
     )
 
     static public let diffusionGemma_26BA4B_it_mxfp4 = ModelConfiguration(
@@ -360,7 +365,6 @@ public typealias ModelRegistry = VLMRegistry
 ///     configuration: VLMRegistry.paligemma3bMix4488bit)
 /// ```
 public final class VLMModelFactory: GenericModelFactory {
-
     public typealias ContextType = ModelContext
     public typealias ContainerType = ModelContainer
 
@@ -456,6 +460,7 @@ public final class VLMModelFactory: GenericModelFactory {
         mergeGenerationConfigSuppressedTokens(generationConfig, into: model)
 
         var mutableConfiguration = configuration
+        eosTokenIds.formUnion(configuration.eosTokenIds)
         mutableConfiguration.eosTokenIds = eosTokenIds
         mutableConfiguration.stopStrings.formUnion(generationConfig?.stopStrings ?? [])
         if mutableConfiguration.generationConfig == nil {
@@ -500,6 +505,7 @@ public final class VLMModelFactory: GenericModelFactory {
         try await loadWeights(
             modelDirectory: modelDirectory, model: model,
             perLayerQuantization: baseConfig.perLayerQuantization,
+            lazyLoad: configuration.lazyLoad,
             weightFileSelection: configuration.weightFileSelection,
             excludedComponents: configuration.excludedComponents)
 
@@ -546,7 +552,8 @@ public final class VLMModelFactory: GenericModelFactory {
             toolCallFormat: mutableConfiguration.toolCallFormat,
             reasoningConfig: mutableConfiguration.reasoningConfig,
             messageGenerator: mutableConfiguration.messageGenerator,
-            generationConfig: mutableConfiguration.generationConfig)
+            generationConfig: mutableConfiguration.generationConfig,
+            lazyLoad: configuration.lazyLoad)
 
         return .init(
             configuration: modelConfig, model: model, processor: processor,

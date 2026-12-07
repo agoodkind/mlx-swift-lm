@@ -64,11 +64,25 @@ let package = Package(
         .default(enabledTraits: ["FoundationModelsIntegration"]),
     ],
     dependencies: [
-        .package(url: "https://github.com/ml-explore/mlx-swift", .upToNextMinor(from: "0.33.0")),
-        // 602.0.0 floor: swift.org publishes signed prebuilt swift-syntax artifacts only for
-        // >= 602 tags on current toolchains; a 600.x/601.x resolution falls back to the full
-        // source compile of swift-syntax.
+        // ── Dependency Update Flow ────────────────────────────────────────────────
+        // ml-explore/mlx-swift  →  agoodkind/mlx-swift (sync bot PR + CI)
+        //
+        // agoodkind/mlx-swift adds custom Metal ops NOT in Apple upstream:
+        //   MLXFast.turboDecodeK/V, turboQuantEncode  (TurboKV compression)
+        //   MLXFast.preadInto, prefault               (SSD streaming)
+        // We MUST depend on the agoodkind fork, NOT ml-explore/mlx-swift.
+        //
+        // Standalone builds pin the validated fork revision. Consumer builds must
+        // select the same revision for the Swift code and Metal kernels.
+        // ─────────────────────────────────────────────────────────────────────────
+        .package(
+            url: "https://github.com/agoodkind/mlx-swift.git",
+            revision: "2ac24867c837355336c9fe9a7a2b37dc29f0850f"),
+
         .package(url: "https://github.com/swiftlang/swift-syntax.git", "602.0.0" ..< "604.0.0"),
+        .package(
+            url: "https://github.com/huggingface/swift-transformers.git",
+            revision: "c21fdcde390313a6d98d8e33a346f2c3486c3ab0"),
     ],
     targets: [
         .target(
@@ -87,6 +101,7 @@ let package = Package(
         .target(
             name: "MLXVLM",
             dependencies: [
+                "MLXLLM",
                 "MLXLMCommon",
                 .product(name: "MLX", package: "mlx-swift"),
                 .product(name: "MLXNN", package: "mlx-swift"),
@@ -94,7 +109,8 @@ let package = Package(
             ],
             path: "Libraries/MLXVLM",
             exclude: [
-                "README.md"
+                "README.md",
+                "Models/test_features.patch"
             ]
         ),
         .target(
@@ -178,12 +194,17 @@ let package = Package(
                 "MLXEmbedders",
                 "MLXRerankers",
                 "MLXScriptedLM",
+                "MLXHuggingFace",
+                .product(name: "Tokenizers", package: "swift-transformers"),
             ],
             path: "Tests/MLXLMTests",
             exclude: [
                 "README.md"
             ],
-            resources: [.process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov")]
+            resources: [
+                .process("Resources/1080p_30.mov"), .process("Resources/audio_only.mov"),
+                .copy("Resources/GemmaVideoTokenizer"),
+            ]
         ),
         .macro(
             name: "MLXHuggingFaceMacros",

@@ -75,6 +75,8 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
 
     private static let logger = MLXLogger(label: "TokenStreamProtocol")
     private var decoder: any TokenStreamDecoder
+    private var currentToken = 0
+    private var currentLogProbabilities: DeferredTokenLogProbabilities?
     var cachedPromptTokenCount = 0
     var speculativeDecodingFallbackReason: SpeculativeDecodingFallbackReason?
     /// Whether the step wrote text the transcript can record, answer or reasoning.
@@ -104,7 +106,9 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
         logProbabilities: DeferredTokenLogProbabilities?,
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
-        process(token, emit: emit)
+        currentToken = token
+        currentLogProbabilities = logProbabilities
+        return process(token, emit: emit)
     }
 
     public mutating func onStopToken(
@@ -113,6 +117,8 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
         emit: (sending Generation) -> Bool
     ) -> TokenLoopDisposition {
         guard decoder.receivesStopTokens else { return .more }
+        currentToken = token
+        currentLogProbabilities = logProbabilities
         return process(token, emit: emit)
     }
 
@@ -171,7 +177,8 @@ public struct TextToolTokenLoopHandler: TokenLoopHandler {
 
         case .response(let response):
             hasOutput = hasOutput || !response.isEmpty
-            if !emit(.chunk(response)) {
+            let logProbability = currentLogProbabilities?.chosenLogProbability.item(Float.self) ?? 0
+            if !emit(.chunk(response, tokenId: currentToken, logprob: logProbability)) {
                 return .cancelled
             }
             return .more

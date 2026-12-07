@@ -163,15 +163,21 @@ func loadWeightArrays(urls: [URL]) throws -> (
 
 /// Tensors under `excludedNamespaces` are never read. A file that holds only excluded tensors
 /// still supplies its metadata.
-func loadModelCheckpoint(urls: [URL], excludedNamespaces: [String] = []) throws
+func loadModelCheckpoint(
+    urls: [URL], excludedNamespaces: [String] = [], materialize: Bool = true
+) throws
     -> ModelCheckpoint
 {
     let exclusions = CheckpointNameMapping(excludedNamespaces.map { .excludePrefix($0) })
-    return try loadModelCheckpoint(urls: urls) { exclusions.mapName($0) != nil }
+    return try loadModelCheckpoint(urls: urls, materialize: materialize) {
+        exclusions.mapName($0) != nil
+    }
 }
 
 /// Only tensors whose names pass `isRead` are read.
-func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bool) throws
+func loadModelCheckpoint(
+    urls: [URL], materialize: Bool = true, isRead: @escaping @Sendable (String) -> Bool
+) throws
     -> ModelCheckpoint
 {
     struct WorkItem {
@@ -243,7 +249,7 @@ func loadModelCheckpoint(urls: [URL], isRead: @escaping @Sendable (String) -> Bo
                 }
 
                 // force this range's I/O here, on this stream, in file-offset order
-                if !selected.isEmpty { eval(Array(selected.values)) }
+                if materialize && !selected.isEmpty { eval(Array(selected.values)) }
                 state.merge(file: item.file, weights: selected, metadata: metadata)
             }
         } catch {
@@ -410,6 +416,7 @@ public func loadWeights(
     modelDirectory: URL, model: BaseLanguageModel,
     quantization: BaseConfiguration.Quantization? = nil,
     perLayerQuantization: BaseConfiguration.PerLayerQuantization? = nil,
+    lazyLoad: Bool = false,
     weightFileSelection: WeightFileSelection = .automatic,
     excludedComponents: Set<ModelComponent> = [],
     componentLoading: ComponentLoading = .onFirstUse
@@ -427,35 +434,148 @@ public func loadWeights(
             of: model, urls: weightURLs, excluded: excludedComponents,
             loading: componentLoading, perLayerQuantization: perLayerQuantization)
         + model.excludedCheckpointNamespaces
-    // The checkpoint goes out of scope before materialization, so tensors that preparation
-    // replaces are freed by then.
-    do {
-        var checkpoint = try loadModelCheckpoint(
-            urls: weightURLs, excludedNamespaces: excludedNamespaces)
-        checkpoint.perLayerQuantization = perLayerQuantization
-        checkpoint = try model.prepareCheckpoint(checkpoint)
-        try applyCheckpoint(checkpoint, to: model)
+    let streaming = ExpertStreamingConfig.shared.isEnabled
+    var checkpoint = try loadModelCheckpoint(
+        urls: weightURLs, excludedNamespaces: excludedNamespaces,
+        materialize: !lazyLoad && !streaming)
+    checkpoint.perLayerQuantization = perLayerQuantization
+    checkpoint = try model.prepareCheckpoint(checkpoint)
+
+    if streaming {
+        ExpertStreamerManager.shared = ExpertStreamerManager(modelDirectory: modelDirectory)
     }
 
-    // Build derived inference-only state and realize the model while the loader
-    // still has exclusive access. Forward passes must remain read-only.
-    materializeModelForInference(model)
+    var stackedScales = [String: MLXArray]()
+    for key in checkpoint.weights.keys
+    where key.contains(".switch_mlp.") && key.hasSuffix(".weight_scale_inv") {
+        stackedScales[key] = checkpoint.weights.removeValue(forKey: key)
+    }
+
+    try applyCheckpoint(checkpoint, to: model, allowMissingWeights: streaming)
+    if streaming {
+        configureStreamingWeights(in: model, stackedScales: stackedScales)
+    }
+
+    if lazyLoad {
+        prepareInferenceState(in: model)
+    } else {
+        materializeModelForInference(model)
+    }
 }
 
-/// Quantize the layers `checkpoint` has scales for, then update `module` with strict validation.
-func applyCheckpoint(_ checkpoint: ModelCheckpoint, to module: Module) throws {
+/// Quantize checkpoint layers and update their parameters.
+func applyCheckpoint(
+    _ checkpoint: ModelCheckpoint, to module: Module, allowMissingWeights: Bool = false
+) throws {
     let weights = checkpoint.weights
     if let perLayerQuantization = checkpoint.perLayerQuantization {
         quantize(model: module) { path, _ in
             guard weights["\(path).scales"] != nil else { return nil }
+            let settings = perLayerQuantization.perLayerQuantization
+            let routerPath = path.replacingOccurrences(of: ".experts.router.", with: ".router.")
+            if let option = settings[path] ?? settings["language_model.\(path)"]
+                ?? settings[routerPath] ?? settings["language_model.\(routerPath)"] {
+                switch option {
+                case .skip: return nil
+                case .quantize(let quantization): return quantization.asTuple
+                }
+            }
             return perLayerQuantization.quantization(layer: path)?.asTuple
         }
     }
-    try module.update(parameters: ModuleParameters.unflattened(weights), verify: [.all])
+    let parameters = ModuleParameters.unflattened(weights)
+    if allowMissingWeights {
+        try module.update(parameters: parameters, verify: .noUnusedKeys)
+    } else {
+        try module.update(parameters: parameters, verify: .all)
+    }
 }
 
-/// Async variant of
-/// ``loadWeights(modelDirectory:model:quantization:perLayerQuantization:weightFileSelection:excludedComponents:componentLoading:)-858j8``.
+private func configureStreamingWeights(
+    in model: BaseLanguageModel, stackedScales: [String: MLXArray]
+) {
+    if ExpertStreamingConfig.shared.isEnabled {
+        // Assign tensorName to each QuantizedSwitchLinear.
+        //
+        // CRITICAL: tensorName must be the ORIGINAL key in the safetensors shard
+        // (before sanitize() strips VLM wrapper prefixes like "language_model."),
+        // because BOTH ExpertStreamerManager.getFile() and the C++ streamedGatherMM
+        // pread() use this key to locate the tensor bytes within the shard file.
+        //
+        // Example for Mistral4:
+        //   post-sanitize path → "model.layers.0.mlp.switch_mlp.gate_proj"
+        //   original shard key → "language_model.model.layers.0.mlp.switch_mlp.gate_proj.weight"
+        //
+        // We probe the ExpertStreamerManager weight map with common VLM prefixes
+        // and fall back to the bare path if none match.
+        for (path, module) in model.leafModules().flattened() {
+            if let sl = module as? SwitchLinear {
+                let bareName = "\(path).weight"
+                
+                // First, check for unstacked format (e.g. Qwen FP8: "experts.N.gate_proj")
+                if bareName.contains(".switch_mlp.") {
+                    let unstackedBaseName = bareName.replacingOccurrences(of: ".switch_mlp.", with: ".experts.")
+                    let expert0Name = unstackedBaseName.replacingOccurrences(of: ".experts.", with: ".experts.0.")
+                    var stripped0Name = expert0Name.replacingOccurrences(of: "language_model.model.", with: "")
+                    stripped0Name = stripped0Name.replacingOccurrences(of: "language_model.", with: "")
+                    stripped0Name = stripped0Name.replacingOccurrences(of: "model.", with: "")
+                    let strippedMtpName = stripped0Name.replacingOccurrences(of: ".mtp.0.", with: ".mtp.")
+                    
+                    let allPrefixes = ["", "model.", "language_model.", "model.language_model."]
+                    let candidates = [expert0Name, stripped0Name, strippedMtpName] + allPrefixes.map { $0 + stripped0Name } + allPrefixes.map { $0 + strippedMtpName }
+                    var foundUnstacked = false
+                    
+                    for candidate in candidates {
+                        if ExpertStreamerManager.shared?.getFile(for: candidate) != nil {
+                            foundUnstacked = true
+                            var map = [Int: (path: String, tensorName: String)]()
+                            for i in 0 ..< sl.numExperts {
+                                let c = candidate.replacingOccurrences(of: ".experts.0.", with: ".experts.\(i).")
+                                if let file = ExpertStreamerManager.shared?.getFile(for: c),
+                                   let dir = ExpertStreamingConfig.shared.modelDirectory {
+                                    map[i] = (dir.appendingPathComponent(file).path, c)
+                                }
+                            }
+                            sl.unstackedSSDMap = map
+                            
+                            break
+                        }
+                    }
+                    
+                    // ALWAYS check if we have a stacked scale tensor for switch_mlp
+                    let scaleKey = path + ".weight_scale_inv"
+
+                    if let scaleTensor = stackedScales[scaleKey] {
+
+                        if !foundUnstacked {
+                            print("[Load] WARNING: foundUnstacked is FALSE for \(scaleKey)!!! Forcing weightScaleInv.")
+                        }
+                        sl.weightScaleInv = scaleTensor
+                    }
+                    
+                    if foundUnstacked { continue }
+                }
+
+                // Normal stacked format
+                var strippedBareName = bareName.replacingOccurrences(of: "language_model.model.", with: "")
+                strippedBareName = strippedBareName.replacingOccurrences(of: "language_model.", with: "")
+                strippedBareName = strippedBareName.replacingOccurrences(of: "model.", with: "")
+                let strippedMtpBareName = strippedBareName.replacingOccurrences(of: ".mtp.0.", with: ".mtp.")
+                
+                let allPrefixes = ["", "model.", "language_model.", "model.language_model."]
+                let normalCandidates = [bareName, strippedBareName, strippedMtpBareName] + allPrefixes.map { $0 + strippedBareName } + allPrefixes.map { $0 + strippedMtpBareName }
+                
+                let originalKey = normalCandidates
+                    .first { ExpertStreamerManager.shared?.getFile(for: $0) != nil }
+                    ?? bareName  // fallback: use bare name
+                sl.tensorName = originalKey
+            }
+        }
+    }
+
+}
+
+/// Load model weights without blocking a Swift concurrency thread.
 ///
 /// Loading blocks its thread on file I/O and fans out with `DispatchQueue.concurrentPerform`.
 /// Swift concurrency's cooperative threads must never block, so this overload runs the load
@@ -465,6 +585,7 @@ public func loadWeights(
     modelDirectory: URL, model: BaseLanguageModel,
     quantization: BaseConfiguration.Quantization? = nil,
     perLayerQuantization: BaseConfiguration.PerLayerQuantization? = nil,
+    lazyLoad: Bool = false,
     weightFileSelection: WeightFileSelection = .automatic,
     excludedComponents: Set<ModelComponent> = [],
     componentLoading: ComponentLoading = .onFirstUse
@@ -483,6 +604,7 @@ public func loadWeights(
                                 modelDirectory: modelDirectory, model: model.consume(),
                                 quantization: quantization,
                                 perLayerQuantization: perLayerQuantization,
+                                lazyLoad: lazyLoad,
                                 weightFileSelection: weightFileSelection,
                                 excludedComponents: excludedComponents,
                                 componentLoading: componentLoading)

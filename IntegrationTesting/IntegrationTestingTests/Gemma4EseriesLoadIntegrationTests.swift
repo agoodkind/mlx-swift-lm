@@ -66,7 +66,7 @@ extension ModelLoadingSuite.Gemma4EseriesLoadIntegrationTests {
         var text = ""
         for await event in stream {
             switch event {
-            case .chunk(let c): text += c
+            case .chunk(let c, _, _): text += c
             case .reasoning(let c): text += c
             default: break
             }

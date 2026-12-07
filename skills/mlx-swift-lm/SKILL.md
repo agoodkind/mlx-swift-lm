@@ -187,7 +187,7 @@ let stream = try await modelContainer.generate(
 
 for await generation in stream {
     switch generation {
-    case .chunk(let text):
+    case .chunk(let text, _, _):
         print(text, terminator: "")
     case .toolCall(let call):
         print("Tool call: \(call.function.name)")
@@ -234,7 +234,7 @@ let stream = try await modelContainer.generate(input: lmInput, parameters: Gener
 
 for await generation in stream {
     switch generation {
-    case .chunk(let text):
+    case .chunk(let text, _, _):
         print(text, terminator: "")
     case .toolCall(let call):
         let result = try await call.execute(with: weatherTool)
@@ -282,7 +282,7 @@ let stream = try await modelContainer.generate(
 )
 
 for await generation in stream {
-    if case .chunk(let text) = generation {
+    if case .chunk(let text, _, _) = generation {
         print(text, terminator: "")
     }
 }

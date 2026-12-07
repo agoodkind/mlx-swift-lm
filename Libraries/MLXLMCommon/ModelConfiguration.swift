@@ -131,6 +131,9 @@ public struct ModelConfiguration: Sendable {
     /// Reasoning (chain-of-thought) protocol for this model (nil = non-reasoning model)
     public var reasoningConfig: ReasoningConfig? = nil
 
+    /// Load weights through memory mapping without evaluating them during loading.
+    public var lazyLoad: Bool = false
+
     /// How to choose which safetensors files in the model directory hold the model's weights.
     ///
     /// The default, ``WeightFileSelection/automatic``, handles a well-packaged checkpoint and
@@ -170,7 +173,8 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        lazyLoad: Bool = false
     ) {
         self.id = .id(id, revision: revision)
         self.modelSubdirectory = modelSubdirectory
@@ -183,6 +187,7 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.lazyLoad = lazyLoad
     }
 
     public init(
@@ -195,7 +200,8 @@ public struct ModelConfiguration: Sendable {
         toolCallFormat: ToolCallFormat? = nil,
         reasoningConfig: ReasoningConfig? = nil,
         messageGenerator: (any MessageGenerator)? = nil,
-        generationConfig: GenerationConfigFile? = nil
+        generationConfig: GenerationConfigFile? = nil,
+        lazyLoad: Bool = false
     ) {
         self.id = .directory(directory)
         self.modelSubdirectory = modelSubdirectory
@@ -208,6 +214,7 @@ public struct ModelConfiguration: Sendable {
         self.reasoningConfig = reasoningConfig
         self.messageGenerator = messageGenerator
         self.generationConfig = generationConfig
+        self.lazyLoad = lazyLoad
     }
 
     /// Maps this configuration's behavioral properties into a
@@ -231,7 +238,8 @@ public struct ModelConfiguration: Sendable {
             messageGenerator: messageGenerator,
             generationConfig: generationConfig,
             weightFileSelection: weightFileSelection,
-            excludedComponents: excludedComponents)
+            excludedComponents: excludedComponents,
+            lazyLoad: lazyLoad)
     }
 
     /// Validated, canonical repository-relative model directory.
@@ -287,6 +295,7 @@ extension ModelConfiguration: Equatable {
             && lhs.weightFileSelection == rhs.weightFileSelection
             && lhs.excludedComponents == rhs.excludedComponents
             && lhs.generationConfig == rhs.generationConfig
+            && lhs.lazyLoad == rhs.lazyLoad
             && sameMessageGenerator(lhs.messageGenerator, rhs.messageGenerator)
     }
 

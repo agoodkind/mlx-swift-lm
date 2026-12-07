@@ -105,7 +105,7 @@ public enum ToolCallFormat: String, Hashable, Sendable, Codable, CaseIterable {
     /// Example: `<start_function_call>call:name{key:value,k:<escape>str<escape>}<end_function_call>`
     case gemma
 
-    /// Gemma4 function call format.
+    /// Gemma 4 function call format.
     /// Example: `<|tool_call>call:name{key:<|"|>value<|"|>}<tool_call|>`
     case gemma4
 

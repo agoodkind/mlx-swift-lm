@@ -75,6 +75,7 @@ public struct ResolvedModelConfiguration: Sendable {
     public var stopStrings: Set<String>
     public var eosTokenIds: Set<Int>
     public var toolCallFormat: ToolCallFormat?
+    public var lazyLoad: Bool
     public var reasoningConfig: ReasoningConfig?
     public var messageGenerator: (any MessageGenerator)?
     public var generationConfig: GenerationConfigFile?
@@ -104,7 +105,8 @@ public struct ResolvedModelConfiguration: Sendable {
         messageGenerator: (any MessageGenerator)? = nil,
         generationConfig: GenerationConfigFile? = nil,
         weightFileSelection: WeightFileSelection = .automatic,
-        excludedComponents: Set<ModelComponent> = []
+        excludedComponents: Set<ModelComponent> = [],
+        lazyLoad: Bool = false
     ) {
         self.modelDirectory = modelDirectory
         self.tokenizerDirectory = tokenizerDirectory
@@ -119,6 +121,7 @@ public struct ResolvedModelConfiguration: Sendable {
         self.generationConfig = generationConfig
         self.weightFileSelection = weightFileSelection
         self.excludedComponents = excludedComponents
+        self.lazyLoad = lazyLoad
     }
 }
 

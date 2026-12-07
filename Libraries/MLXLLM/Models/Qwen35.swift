@@ -7,6 +7,8 @@
 //  Port of https://github.com/ml-explore/mlx-lm/blob/main/mlx_lm/models/qwen3_5.py
 //
 
+@preconcurrency import AVFoundation
+@preconcurrency import CoreImage.CIFilterBuiltins
 import Foundation
 import MLX
 import MLXLMCommon
@@ -54,6 +56,9 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
     public internal(set) var moeIntermediateSize: Int = 0
     var normTopkProb: Bool = true
 
+    // MTP fields
+    public var numNextnPredictLayers: Int = 0
+
     enum CodingKeys: String, CodingKey {
         case modelType = "model_type"
         case hiddenSize = "hidden_size"
@@ -85,6 +90,7 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
         case sharedExpertIntermediateSize = "shared_expert_intermediate_size"
         case moeIntermediateSize = "moe_intermediate_size"
         case normTopkProb = "norm_topk_prob"
+        case numNextnPredictLayers = "num_nextn_predict_layers"
     }
 
     public init(from decoder: Decoder) throws {
@@ -148,6 +154,10 @@ public struct Qwen35TextConfiguration: Codable, Sendable {
         self.moeIntermediateSize =
             try container.decodeIfPresent(Int.self, forKey: .moeIntermediateSize) ?? 0
         self.normTopkProb = try container.decodeIfPresent(Bool.self, forKey: .normTopkProb) ?? true
+        
+        self.numNextnPredictLayers =
+            try container.decodeIfPresent(Int.self, forKey: .numNextnPredictLayers)
+            ?? mtpNumHiddenLayers
 
         let ropeContainer = try decoder.container(keyedBy: RopeParametersCodingKey.self)
         let ropeParameters = try ropeContainer.decodeIfPresent(
@@ -525,6 +535,24 @@ final class Qwen35GatedDeltaNet: Module {
     }
 }
 
+final class MathRMSNorm: Module, UnaryLayer {
+    @ParameterInfo(key: "weight") var weight: MLXArray
+    let eps: Float
+    init(dimensions: Int, eps: Float = 1e-6) {
+        self.eps = eps
+        _weight.wrappedValue = MLXArray.ones([dimensions])
+        super.init()
+    }
+    func callAsFunction(_ hiddenStates: MLXArray) -> MLXArray {
+        let isCPU = Device.defaultDevice().deviceType == .cpu
+        if isCPU {
+            let variance = mean(square(hiddenStates), axis: -1, keepDims: true)
+            return (hiddenStates * rsqrt(variance + eps)) * weight
+        }
+        return MLXFast.rmsNorm(hiddenStates, weight: weight, eps: eps)
+    }
+}
+
 // MARK: - Attention
 
 final class Qwen35Attention: Module {
@@ -537,8 +565,8 @@ final class Qwen35Attention: Module {
     @ModuleInfo(key: "v_proj") var vProj: Linear
     @ModuleInfo(key: "o_proj") var oProj: Linear
 
-    @ModuleInfo(key: "q_norm") var qNorm: RMSNorm
-    @ModuleInfo(key: "k_norm") var kNorm: RMSNorm
+    @ModuleInfo(key: "q_norm") var qNorm: MathRMSNorm
+    @ModuleInfo(key: "k_norm") var kNorm: MathRMSNorm
 
     let rope: RoPELayer
 
@@ -557,8 +585,8 @@ final class Qwen35Attention: Module {
         _oProj.wrappedValue = Linear(
             args.attentionHeads * headDim, args.hiddenSize, bias: args.attentionBias)
 
-        _qNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: args.rmsNormEps)
-        _kNorm.wrappedValue = RMSNorm(dimensions: headDim, eps: args.rmsNormEps)
+        _qNorm.wrappedValue = MathRMSNorm(dimensions: headDim, eps: args.rmsNormEps)
+        _kNorm.wrappedValue = MathRMSNorm(dimensions: headDim, eps: args.rmsNormEps)
 
         let ropeDims = Int(Float(headDim) * args.partialRotaryFactor)
         self.rope = initializeRope(
@@ -642,7 +670,15 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
     init(_ args: Qwen35TextConfiguration) {
         self.normTopkProb = args.normTopkProb
         self.numExperts = args.numExperts
-        self.topK = args.numExpertsPerTok
+        self.topK = {
+            if let override = ProcessInfo.processInfo.environment["SWIFTLM_TOP_K"],
+               let k = Int(override), k > 0 {
+                let effective = min(k, args.numExpertsPerTok)
+                print("[SwiftLM] Top-K override: \(args.numExpertsPerTok) -> \(effective)")
+                return effective
+            }
+            return args.numExpertsPerTok
+        }()
 
         _gate.wrappedValue = Linear(args.hiddenSize, args.numExperts, bias: false)
         _switchMLP.wrappedValue = SwitchGLU(
@@ -662,7 +698,7 @@ final class Qwen35SparseMoeBlock: Module, UnaryLayer {
         // Decode (S == 1) runs through a compiled trace: fusion merges the
         // elementwise chains into fewer kernels, bit-identically. Prefill
         // stays unfused — it is GEMM-bound and would pay a trace per shape.
-        if x.dim(1) != 1 {
+        if x.dim(1) != 1 || ExpertStreamingConfig.shared.isEnabled {
             return forward(x)
         }
         return compiledForward(self, x)
@@ -706,8 +742,8 @@ final class Qwen35DecoderLayer: Module {
     @ModuleInfo(key: "self_attn") var selfAttn: Qwen35Attention?
     @ModuleInfo(key: "linear_attn") var linearAttn: Qwen35GatedDeltaNet?
 
-    @ModuleInfo(key: "input_layernorm") var inputLayerNorm: RMSNorm
-    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: RMSNorm
+    @ModuleInfo(key: "input_layernorm") var inputLayerNorm: MathRMSNorm
+    @ModuleInfo(key: "post_attention_layernorm") var postAttentionLayerNorm: MathRMSNorm
 
     @ModuleInfo(key: "mlp") var mlp: Module
 
@@ -731,16 +767,23 @@ final class Qwen35DecoderLayer: Module {
             )
         }
 
-        _inputLayerNorm.wrappedValue = RMSNorm(
+        _inputLayerNorm.wrappedValue = MathRMSNorm(
             dimensions: args.hiddenSize,
             eps: args.rmsNormEps
         )
-        _postAttentionLayerNorm.wrappedValue = RMSNorm(
+        _postAttentionLayerNorm.wrappedValue = MathRMSNorm(
             dimensions: args.hiddenSize,
             eps: args.rmsNormEps
         )
 
         super.init()
+    }
+
+    private func prefaultEvaluatable(_ evalObj: Evaluatable?) {
+        guard let evalObj = evalObj else { return }
+        for array in evalObj.innerState() {
+            MLXFast.prefault(array)
+        }
     }
 
     func callAsFunction(
@@ -751,10 +794,25 @@ final class Qwen35DecoderLayer: Module {
         positionOffset: Int? = nil,
         checkpointAfter: Int? = nil
     ) -> MLXArray {
-        // Single-token unmasked decode runs the layer as one traced function
-        // (two for full attention, split at the KV write). Everything else
-        // takes the general body below.
-        if x.dim(1) == 1, ssmMask == nil {
+        
+        // OS VM SWAP WATCHDOG BYPASS: 
+        // For massive models (e.g. 122B Qwen on 64GB Mac), Apple Unified Memory will swap
+        // weights and KV Cache to disk. If the GPU page-faults these during execution, it blocks the thread
+        // generating kIOGPUCommandBufferCallbackErrorTimeout after 5 seconds.
+        // By evaluating innerState() sequentially on the CPU thread here, we force the SSD load
+        // safely outside of the Apple Metal limits. KERNEL EXECUTION DROPS FROM 5s+ TO 100ms.
+        if ProcessInfo.processInfo.environment["EXPERIMENTAL_SSD_STREAM"] != nil {
+            prefaultEvaluatable(self.inputLayerNorm)
+            prefaultEvaluatable(self.postAttentionLayerNorm)
+            prefaultEvaluatable(self.selfAttn)
+            prefaultEvaluatable(self.linearAttn)
+            prefaultEvaluatable(cache)
+            // WE MUST NOT PREFAULT MOE EXPERTS TO AVOID MEMORY CRASH
+        }
+
+        if x.dim(1) == 1, ssmMask == nil, positionOffset == nil,
+            checkpointAfter == nil, !ExpertStreamingConfig.shared.isEnabled
+        {
             if isLinear, let mambaCache = cache as? MambaCache {
                 return decodeLinearLayer(x, cache: mambaCache)
             }
@@ -775,7 +833,44 @@ final class Qwen35DecoderLayer: Module {
         }
 
         let h = x + r
-        return h + (mlp as! UnaryLayer)(postAttentionLayerNorm(h))
+        
+        // ─────────────────────────────────────────────────────────────────────
+        // FLUSH-LOAD-EXECUTE ARCHITECTURE: Phase 1 (Flush & Split)
+        // ─────────────────────────────────────────────────────────────────────
+        // If we are processing a Mixture of Experts layer AND SSD expert streaming
+        // is active, we explicitly evaluate the attention subgraph (`h`) and
+        // synchronize the Metal GPU queue here.
+        //
+        // THIS IS VITAL FOR SSD STREAMING: When SSD Expert Streaming evaluates
+        // the `mlp` custom op, it performs a highly latency-sensitive `load_sync`
+        // (blocking the CPU). Ensuring the previous GPU work is committed and
+        // completed means the expert GEMM executes on an isolated, empty Metal
+        // Command Buffer.
+        //
+        // GATING: The flush is ONLY needed when streaming experts from SSD. With
+        // experts resident in RAM (default 35B-A3B path), these two per-layer
+        // syncs drain the Metal command queue 2x per layer x 32 layers = 64 hard
+        // CPU<->GPU syncs per token, capping GPU utilization well below 100% and
+        // serializing kernel launches that MLX would otherwise pipeline.
+        // ─────────────────────────────────────────────────────────────────────
+        let needsMoeFlush = (self.mlp is Qwen35SparseMoeBlock)
+            && ExpertStreamingConfig.shared.isEnabled
+        if needsMoeFlush {
+            if let cacheState = cache {
+                eval([h] + cacheState.innerState())
+            } else {
+                eval(h)
+            }
+            Stream.gpu.synchronize()
+        }
+
+        let mlpOutput = (self.mlp as! UnaryLayer)(postAttentionLayerNorm(h))
+        let finalH = h + mlpOutput
+        if needsMoeFlush {
+            eval(finalH)
+            Stream.gpu.synchronize()
+        }
+        return finalH
     }
 
     // MARK: - Compiled decode blocks
@@ -879,14 +974,21 @@ final class Qwen35DecoderLayer: Module {
 
 // MARK: - Text Model
 
-public class Qwen35TextModelInner: Module {
-    @ModuleInfo(key: "embed_tokens") var embedTokens: Embedding
+public class Qwen35TextModelInner: Module, LayerPartitionable, StreamableMoE {
+    @ModuleInfo(key: "embed_tokens") public var embedTokens: Embedding
 
     let layers: [Qwen35DecoderLayer]
-    let norm: RMSNorm
+    let norm: MathRMSNorm
 
     let ssmIdx: Int?
     let faIdx: Int?
+
+    // LayerPartitionable
+    public var gpuLayerCount: Int?
+    public var totalLayerCount: Int { layers.count }
+    
+    // StreamableMoE
+    public var streamExperts: Bool = false
 
     init(_ args: Qwen35TextConfiguration) {
         precondition(args.vocabularySize > 0)
@@ -901,7 +1003,7 @@ public class Qwen35TextModelInner: Module {
         }
         self.layers = layers
 
-        self.norm = RMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        self.norm = MathRMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
 
         self.ssmIdx = layers.firstIndex(where: { $0.isLinear })
         self.faIdx = layers.firstIndex(where: { !$0.isLinear })
@@ -955,7 +1057,7 @@ public class Qwen35TextModelInner: Module {
         var hiddenStates = embedTokens(inputs)
 
         var cacheArray = cache
-        if cacheArray == nil {
+        if cacheArray == nil || cacheArray?.count != layers.count {
             cacheArray = Array(repeating: nil as KVCache?, count: layers.count)
         }
 
@@ -972,9 +1074,11 @@ public class Qwen35TextModelInner: Module {
             let attnMask =
                 layer.isLinear
                 ? MLXFast.ScaledDotProductAttentionMaskMode.none : faMask
-            hiddenStates = layer(
-                hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
-                checkpointAfter: checkpointAfter)
+            hiddenStates = partitionedLayerCall(index: i, gpuLayerCount: gpuLayerCount, stream: streamExperts, cacheToEval: cacheArray?[i]) {
+                layer(
+                    hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i],
+                    checkpointAfter: checkpointAfter)
+            }
         }
 
         return applyFinalNorm ? norm(hiddenStates) : hiddenStates
@@ -1042,7 +1146,9 @@ public class Qwen35TextModelInner: Module {
     /// everything else on a decode step is static-shaped, so the segments
     /// compile concretely.
     private func decodeStep(_ inputs: MLXArray, _ cache: [KVCache?]) -> MLXArray? {
-        guard cache.count == layers.count else { return nil }
+        guard cache.count == layers.count, gpuLayerCount == nil, !streamExperts,
+            !ExpertStreamingConfig.shared.isEnabled
+        else { return nil }
         // The schedule is only valid when the masks the general path would
         // build both come out empty.
         if let ssmIdx,
@@ -1105,6 +1211,41 @@ public class Qwen35TextModelInner: Module {
 
         return carry
     }
+
+    public func callCapturing(_ inputs: MLXArray, cache: [KVCache?]? = nil, captureLayerIDs: Set<Int>) -> (MLXArray, [Int: MLXArray]) {
+        var hiddenStates = embedTokens(inputs)
+
+        var cacheArray = cache
+        if cacheArray == nil || cacheArray?.count != layers.count {
+            cacheArray = Array(repeating: nil as KVCache?, count: layers.count)
+        }
+
+        let faMask = faIdx.map {
+            createAttentionMask(h: hiddenStates, cache: cacheArray?[$0])
+        } ?? .none
+        let ssmMask = ssmIdx.flatMap {
+            createSSMMask(h: hiddenStates, cache: cacheArray?[$0] as? MambaCache)
+        }
+
+        var captured = [Int: MLXArray]()
+
+        for (i, layer) in layers.enumerated() {
+            let mask = layer.isLinear ? ssmMask : nil
+            let attnMask =
+                layer.isLinear
+                ? MLXFast.ScaledDotProductAttentionMaskMode.none : faMask
+            hiddenStates = partitionedLayerCall(index: i, gpuLayerCount: gpuLayerCount, stream: streamExperts, cacheToEval: cacheArray?[i]) {
+                layer(
+                    hiddenStates, attentionMask: attnMask, ssmMask: mask, cache: cacheArray?[i])
+            }
+            
+            if captureLayerIDs.contains(i) {
+                captured[i] = hiddenStates
+            }
+        }
+
+        return (norm(hiddenStates), captured)
+    }
 }
 
 public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
@@ -1115,7 +1256,11 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
     /// The text model's geometry.
     public let configuration: Qwen35TextConfiguration
 
-    @ModuleInfo(key: "lm_head") var lmHead: Linear?
+    @ModuleInfo(key: "lm_head") public var lmHead: Linear?
+
+    // MTP heads — loaded only when SWIFTLM_MTP_ENABLE=1 and the checkpoint retains them.
+    // Key path: "mtp.{i}.{subkey}" maps into mtp[i].
+    @ModuleInfo(key: "mtp") public var mtp: [Qwen35MTPLayer]
 
     public init(_ args: Qwen35TextConfiguration) {
         self.configuration = args
@@ -1125,6 +1270,12 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
 
         if !args.tieWordEmbeddings {
             _lmHead.wrappedValue = Linear(args.hiddenSize, args.vocabularySize, bias: false)
+        }
+
+        // Allocate MTP head modules (populated by weight loader if SWIFTLM_MTP_ENABLE=1)
+        let numMTP = MTPConfig.retainMTPWeights ? args.numNextnPredictLayers : 0
+        _mtp.wrappedValue = (0 ..< numMTP).map { i in
+            Qwen35MTPLayer(args, layerIdx: args.hiddenLayers + i)
         }
     }
 
@@ -1218,7 +1369,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
 
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
-            checkpoint, layout: .text, tiedWordEmbeddings: configuration.tieWordEmbeddings)
+            checkpoint, layout: .text, tiedWordEmbeddings: configuration.tieWordEmbeddings,
+            retainMTP: MTPConfig.retainMTPWeights)
         checkpoint.weights = try sanitize(
             weights: checkpoint.weights, metadata: checkpoint.metadata)
         return checkpoint
@@ -1234,7 +1386,8 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
         // layout is the reliable signal on its own.
         let shouldShiftNormWeights = hasUnsanitizedConv1d
 
-        var weights = Qwen35CheckpointPolicy.targetWeights(weights)
+        var weights = Qwen35CheckpointPolicy.targetWeights(
+            weights, retainMTP: MTPConfig.retainMTPWeights)
 
         weights = filterLMHeadWeights(
             from: weights, tiedWordEmbeddings: configuration.tieWordEmbeddings)
@@ -1249,15 +1402,32 @@ public class Qwen35TextModel: Module, LLMModel, KVCacheDimensionProvider {
 
         for k in Array(weights.keys) {
             guard let v = weights[k] else { continue }
-            if k.contains("conv1d.weight") && v.dim(-1) != 1 {
-                weights[k] = v.movedAxis(source: 2, destination: 1)
+            
+            // Add the head index only when the checkpoint omits it.
+            var components = k.split(separator: ".").map(String.init)
+            if let mtpIndex = components.firstIndex(of: "mtp"),
+                components.indices.contains(mtpIndex + 1),
+                Int(components[mtpIndex + 1]) == nil
+            {
+                components.insert("0", at: mtpIndex + 1)
+            }
+            let updatedKey = components.joined(separator: ".")
+            let updatedVal = v
+            
+            if updatedKey != k {
+                weights.removeValue(forKey: k)
+                weights[updatedKey] = v
+            }
+            
+            if updatedKey.contains("conv1d.weight") && updatedVal.dim(-1) != 1 {
+                weights[updatedKey] = updatedVal.movedAxis(source: 2, destination: 1)
                 continue
             }
             if shouldShiftNormWeights
-                && normKeys.contains(where: { k.hasSuffix($0) })
-                && v.ndim == 1
+                && normKeys.contains(where: { updatedKey.hasSuffix($0) })
+                && updatedVal.ndim == 1
             {
-                weights[k] = v + MLXArray(1, dtype: v.dtype)
+                weights[updatedKey] = updatedVal + MLXArray(1, dtype: updatedVal.dtype)
             }
         }
 
@@ -1311,7 +1481,7 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
 
-    @ModuleInfo(key: "language_model") var languageModel: Qwen35TextModel
+    @ModuleInfo(key: "language_model") public var languageModel: Qwen35TextModel
 
     /// The text backbone's geometry.
     public var configuration: Qwen35TextConfiguration { languageModel.configuration }
@@ -1354,7 +1524,8 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
     public func prepareCheckpoint(_ checkpoint: ModelCheckpoint) throws -> ModelCheckpoint {
         var checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
             checkpoint, layout: .wrappedText,
-            tiedWordEmbeddings: languageModel.configuration.tieWordEmbeddings)
+            tiedWordEmbeddings: languageModel.configuration.tieWordEmbeddings,
+            retainMTP: MTPConfig.retainMTPWeights)
         checkpoint.weights = try sanitize(
             weights: checkpoint.weights, metadata: checkpoint.metadata)
         return checkpoint
@@ -1363,8 +1534,40 @@ public class Qwen35Model: Module, LLMModel, KVCacheDimensionProvider {
     public func sanitize(weights: [String: MLXArray]) throws -> [String: MLXArray] {
         let checkpoint = try Qwen35CheckpointPolicy.prepareTarget(
             .init(weights: weights), layout: .wrappedText,
-            tiedWordEmbeddings: languageModel.configuration.tieWordEmbeddings)
-        return languageModel.sanitize(weights: checkpoint.weights)
+            tiedWordEmbeddings: languageModel.configuration.tieWordEmbeddings,
+            retainMTP: MTPConfig.retainMTPWeights)
+        var sanitized = checkpoint.weights
+
+        // FP8 block-wise dequantization for Qwen3.6-27B-FP8 (dense checkpoint).
+        // Official FP8 checkpoints ship each weight tensor alongside a
+        // "weight_scale_inv" tensor with shape [outFeatures/128, inFeatures/128].
+        // We dequantize eagerly here (dense model fits in 64 GB without lazy streaming).
+        var processed = [String: MLXArray]()
+        for (key, value) in sanitized {
+            if key.hasSuffix(".weight_scale_inv") {
+                let wKey = key.replacingOccurrences(of: "_scale_inv", with: "")
+                if let w = sanitized[wKey], processed[wKey] == nil {
+                    // Block-wise: scale_inv is [outBlocks, inBlocks], w is [outDim, inDim]
+                    // Swift MLX maps F8_E4M3 → uint8; fromFp8 gives the same signed
+                    // [-448,448] range that Python mx.load() produces automatically.
+                    let wFp: MLXArray = MLXFast.fromFp8(w, dtype: .bfloat16)
+                    let bs = 128
+                    let (m, n) = (wFp.dim(0), wFp.dim(1))
+                    let padBottom = (bs - m % bs) % bs
+                    let padSide   = (bs - n % bs) % bs
+                    var padded = MLX.padded(wFp, widths: [[0, padBottom], [0, padSide]])
+                    padded = padded.reshaped([(m + padBottom) / bs, bs, (n + padSide) / bs, bs])
+                    let scaled = padded * value[0..., .newAxis, 0..., .newAxis]
+                    let dequant = scaled.reshaped([m + padBottom, n + padSide])[0 ..< m, 0 ..< n]
+                    processed[wKey] = dequant.asType(.bfloat16)
+                }
+            } else if processed[key] == nil {
+                processed[key] = value
+            }
+        }
+        if !processed.isEmpty { sanitized = processed }
+
+        return languageModel.sanitize(weights: sanitized)
     }
 }
 
@@ -1379,6 +1582,118 @@ extension Qwen35Model: ModelComponentsProviding {
         Qwen35CheckpointPolicy.components
     }
 }
+// MARK: - MTPLanguageModel conformance for Qwen35Model (outer wrapper)
+//
+// Server.swift casts `context.model as? (any MTPLanguageModel)`.
+// The actual MTP implementation lives on `Qwen35TextModel` (the inner model),
+// so we bridge through here. This makes both `qwen3_5` and `qwen3_5_moe`
+// model types participate in MTP speculative decoding when --mtp is passed.
+extension Qwen35Model: MTPLanguageModel {
+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray] {
+        languageModel.callMTP(inputs, cache: cache, mtpCaches: mtpCaches)
+    }
+
+    public func makeMTPCaches(parameters: GenerateParameters?) -> [[KVCache]] {
+        languageModel.makeMTPCaches(parameters: parameters)
+    }
+}
+
+// MARK: - MTP Module
+
+/// A single MTP (Multi-Token Prediction) head for Qwen3.6.
+/// Architecture mirrors the official schema:
+///   pre_fc_norm_embedding: RMSNorm on the embedded token
+///   pre_fc_norm_hidden: RMSNorm on the hidden state
+///   fc: Linear that combines enorm(embed) + hnorm(h) -> hidden_size
+///   layers: Array of Qwen35DecoderLayer for extra context
+///   norm: Final RMSNorm on the MTP output
+public class Qwen35MTPLayer: Module {
+    @ModuleInfo(key: "pre_fc_norm_embedding") var preFCNormEmbedding: MathRMSNorm
+    @ModuleInfo(key: "pre_fc_norm_hidden") var preFCNormHidden: MathRMSNorm
+    @ModuleInfo(key: "fc") var fc: Linear
+    @ModuleInfo(key: "layers") var layers: [Qwen35DecoderLayer]
+    @ModuleInfo(key: "norm") var norm: MathRMSNorm
+
+    init(_ args: Qwen35TextConfiguration, layerIdx: Int) {
+        _preFCNormEmbedding.wrappedValue = MathRMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _preFCNormHidden.wrappedValue = MathRMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+        _fc.wrappedValue = Linear(args.hiddenSize * 2, args.hiddenSize, bias: false)
+        // MTP layers in Qwen3.6 use full attention. Force this by passing a full attention layerIdx.
+        _layers.wrappedValue = [Qwen35DecoderLayer(args, layerIdx: args.fullAttentionInterval - 1)]
+        _norm.wrappedValue = MathRMSNorm(dimensions: args.hiddenSize, eps: args.rmsNormEps)
+    }
+
+    func callAsFunction(
+        _ hiddenState: MLXArray,
+        embedding: MLXArray,
+        attentionMask: MLXFast.ScaledDotProductAttentionMaskMode,
+        ssmMask: MLXArray?,
+        cache: KVCache?
+    ) -> MLXArray {
+        var h = fc(concatenated([preFCNormEmbedding(embedding), preFCNormHidden(hiddenState)], axis: -1))
+        for layer in layers {
+            h = layer(h, attentionMask: attentionMask, ssmMask: ssmMask, cache: cache)
+        }
+        return norm(h)
+    }
+}
+
+// MARK: - MTPLanguageModel Conformance for Qwen35TextModel
+
+extension Qwen35TextModel: MTPLanguageModel {
+    /// Forward pass through the main model **and** all MTP heads.
+    /// Returns: [main_logits, mtp_head_0_logits, mtp_head_1_logits, ...]
+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray] {
+        guard !mtp.isEmpty else {
+            // Fallback: no MTP heads loaded; return only main logits
+            return [callAsFunction(inputs, cache: cache)]
+        }
+
+        // Embed tokens — needed as the MTP layer input alongside main hidden state
+        let embedding = model.embedTokens(inputs)   // [B, S, D]
+        let mainHidden = model(inputs, cache: cache) // [B, S, D] (normed)
+
+        // Main logits
+        let mainLogits: MLXArray
+        if let head = lmHead {
+            mainLogits = head(mainHidden)
+        } else {
+            mainLogits = model.embedTokens.asLinear(mainHidden)
+        }
+
+        // MTP heads — each refines the previous hidden state
+        var result = [mainLogits]
+        var prevHidden = mainHidden
+        for (i, mtpLayer) in mtp.enumerated() {
+            let mtpCache: [KVCache]? = mtpCaches?[i]
+            let faMask = createAttentionMask(h: prevHidden, cache: mtpCache?.first)
+            let mtpHidden = mtpLayer(
+                prevHidden, embedding: embedding,
+                attentionMask: faMask, ssmMask: nil, cache: mtpCache?.first
+            )
+            
+            // Project the MTP hidden state to vocabulary logits using the shared lm_head
+            if let head = lmHead {
+                result.append(head(mtpHidden))
+            } else {
+                result.append(model.embedTokens.asLinear(mtpHidden))
+            }
+            
+            // The hidden state is passed to the next MTP layer
+            prevHidden = mtpHidden
+        }
+        return result
+    }
+
+    /// Allocate persistent KVCache arrays for each MTP head
+    public func makeMTPCaches(parameters: GenerateParameters?) -> [[KVCache]] {
+        return mtp.map { mtpLayer in
+            // Each MTP layer contains a single DecoderLayer which needs one KVCache
+            [KVCacheSimple()]
+        }
+    }
+}
+
 
 extension Qwen35Model: SpeculativeCacheRewindModel {
     public var maximumNativeTargetCacheRewind: Int { 1 }

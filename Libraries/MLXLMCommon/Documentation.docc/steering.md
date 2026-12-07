@@ -55,7 +55,7 @@ for try await event in session.streamDetails(to: "Explain this implementation") 
         acknowledge(ids)
     case .steering(.failed(let failure)):
         report(failure.instructions, failure.reason)
-    case .chunk(let text):
+    case .chunk(let text, _, _):
         display(text)
     case .reasoning(let text):
         displayThinking(text)

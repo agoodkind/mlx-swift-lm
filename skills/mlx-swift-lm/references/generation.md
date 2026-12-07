@@ -42,7 +42,7 @@ let params = GenerateParameters(maxTokens: 300, temperature: 0.6)
 let stream = try generate(input: lmInput, parameters: params, context: context)
 for await event in stream {
     switch event {
-    case .chunk(let text):
+    case .chunk(let text, _, _):
         print(text, terminator: "")
     case .reasoning(let text):
         // Thinking, with the protocol's delimiters removed. Keep it out of the

@@ -29,13 +29,13 @@ import MLXNN
 
 private let kRMSEps: Float = 1e-6
 
-private let _addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = compile(
+private let _addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLXLMCommon.compile(
     shapeless: true
 ) { residual, x, weight in
     residual + MLXFast.rmsNorm(x, weight: weight, eps: kRMSEps)
 }
 
-private let _geluMul: @Sendable (MLXArray, MLXArray) -> MLXArray = compile(
+private let _geluMul: @Sendable (MLXArray, MLXArray) -> MLXArray = MLXLMCommon.compile(
     shapeless: true
 ) { gate, other in
     geluApproximate(gate) * other
@@ -57,13 +57,13 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
     var vocabSizePerLayerInput: Int = 262144
     var numKeyValueHeads: Int = 1
     var numGlobalKeyValueHeads: Int?
-    var numKvSharedLayers: Int = 20
+    var numKvSharedLayers: Int = 0
     var hiddenSizePerLayerInput: Int = 256
     var slidingWindow: Int = 512
     var slidingWindowPattern: Int = 5
     var maxPositionEmbeddings: Int = 131072
     var attentionKeqV: Bool = false
-    var finalLogitSoftcapping: Float = 30.0
+    var finalLogitSoftcapping: Float? = 30.0
     var useDoubleWideMlp: Bool = true
     // MoE block (E-series: enable_moe_block=true)
     var enableMoEBlock: Bool = false
@@ -136,8 +136,12 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
             try container.decodeIfPresent(Int.self, forKey: .numKeyValueHeads) ?? 1
         self.numGlobalKeyValueHeads =
             try container.decodeIfPresent(Int.self, forKey: .numGlobalKeyValueHeads)
+        // An absent key must mean "no KV sharing": this value now decides whether K/V
+        // projections are built at all (see hasKv in Gemma4TextAttention.init), so a
+        // default of 20 would silently drop K/V for the last 20 layers of any config
+        // that omits the key.
         self.numKvSharedLayers =
-            try container.decodeIfPresent(Int.self, forKey: .numKvSharedLayers) ?? 20
+            try container.decodeIfPresent(Int.self, forKey: .numKvSharedLayers) ?? 0
         self.hiddenSizePerLayerInput =
             try container.decodeIfPresent(Int.self, forKey: .hiddenSizePerLayerInput) ?? 256
         self.slidingWindow = try container.decodeIfPresent(Int.self, forKey: .slidingWindow) ?? 512
@@ -148,7 +152,7 @@ public struct Gemma4TextConfiguration: Codable, Sendable {
         self.attentionKeqV =
             try container.decodeIfPresent(Bool.self, forKey: .attentionKeqV) ?? false
         self.finalLogitSoftcapping =
-            try container.decodeIfPresent(Float.self, forKey: .finalLogitSoftcapping) ?? 30.0
+            try container.decodeIfPresent(Float.self, forKey: .finalLogitSoftcapping)
         self.useDoubleWideMlp =
             try container.decodeIfPresent(Bool.self, forKey: .useDoubleWideMlp) ?? true
         self.enableMoEBlock =
@@ -207,6 +211,81 @@ private class RMSNormNoScale: Module {
     }
 }
 
+private class ScaledLinear: Module, UnaryLayer, Quantizable {
+    @ModuleInfo(key: "weight") var weight: MLXArray
+    let scalar: Float
+
+    init(inFeatures: Int, outFeatures: Int, scalar: Float) {
+        self._weight.wrappedValue = MLXArray.zeros([outFeatures, inFeatures])
+        self.scalar = scalar
+        super.init()
+    }
+
+    /// Adopt an already-materialised weight — used by the quantized subclass, which
+    /// cannot assign the wrapped property directly.
+    fileprivate init(weight: MLXArray, scalar: Float) {
+        self._weight.wrappedValue = weight
+        self.scalar = scalar
+        super.init()
+    }
+
+    func callAsFunction(_ x: MLXArray) -> MLXArray {
+        matmul(x, weight.T) * scalar
+    }
+
+    // Holds a bare MLXArray rather than wrapping a Linear, so quantize() could not
+    // convert it and it stayed float while the checkpoint ships it quantized —
+    // model.update then failed on packed-vs-unpacked shapes (SwiftLM #120). The
+    // quantized form subclasses this one because Module.update can only replace a child
+    // with an instance of the declared property type.
+    func toQuantized(groupSize: Int, bits: Int, mode: QuantizationMode) -> Module {
+        QuantizedScaledLinear(self, groupSize: groupSize, bits: bits, mode: mode)
+    }
+}
+
+private final class QuantizedScaledLinear: ScaledLinear, Quantized {
+    @ModuleInfo(key: "scales") var scales: MLXArray
+    @ModuleInfo(key: "biases") var biases: MLXArray?
+    let groupSize: Int
+    let bits: Int
+    let mode: QuantizationMode
+
+    init(_ other: ScaledLinear, groupSize: Int, bits: Int, mode: QuantizationMode) {
+        self.groupSize = groupSize
+        self.bits = bits
+        self.mode = mode
+        let (quantizedWeight, scales, biases) = MLX.quantized(
+            other.weight, groupSize: groupSize, bits: bits, mode: mode)
+        self._scales.wrappedValue = scales
+        self._biases.wrappedValue = biases
+        super.init(weight: quantizedWeight, scalar: other.scalar)
+        // Packed integer weights must not surface as trainable parameters, matching
+        // QuantizedLinear and QuantizedSwitchLinear.
+        self.freeze()
+    }
+
+    override func callAsFunction(_ x: MLXArray) -> MLXArray {
+        let y = quantizedMatmul(
+            x, weight, scales: scales, biases: biases,
+            transpose: true, groupSize: groupSize, bits: bits, mode: mode)
+        return y * scalar
+    }
+}
+
+private typealias Gemma4PositionOffset = RoPEOffset
+
+private func gemma4CapturePositionOffset(from cache: KVCache?) -> Gemma4PositionOffset {
+    cache?.ropeOffset ?? .scalar(0)
+}
+
+private func gemma4ApplyRotaryPosition<R: RoPELayer>(
+    _ rope: R,
+    to x: MLXArray,
+    offset: Gemma4PositionOffset
+) -> MLXArray {
+    applyRotaryPosition(rope, to: x, offset: offset)
+}
+
 // MARK: - Attention
 
 private class Gemma4Attention: Module {
@@ -258,20 +337,31 @@ private class Gemma4Attention: Module {
         self.scale = 1.0
 
         self._qProj.wrappedValue = Linear(dim, nHeads * effectiveHeadDim, bias: false)
-        // KV-shared layers (the last `num_kv_shared_layers`) reuse the K/V of an earlier
-        // layer of the same attention type, so they own no k_proj/v_proj. Quantized
-        // (QAT) checkpoints prune those tensors; create them only for the KV-owning
-        // layers so the module tree matches the checkpoint. (Older/PTQ checkpoints that
-        // still ship the redundant tensors are dropped in `sanitize`.) Same predicate as
-        // the double-wide MLP gate.
+
+        // A layer owns its own K/V only if it sits before the first KV-shared layer.
+        //
+        // This previously assumed that a main model always ships K/V for every layer and
+        // that only an assistant model (numHiddenLayers == numKvSharedLayers) omits them.
+        // That is not true of gemma-4-e4b-it-4bit: 42 layers with num_kv_shared_layers 18,
+        // where layers 24-41 carry only q_proj/q_norm/o_proj. Building k_proj there made
+        // model.update(verify: .all) demand tensors the checkpoint does not contain and
+        // the model failed to load at layer 24 (SwiftLM #120). The assistant case still
+        // works: numHiddenLayers == numKvSharedLayers puts the boundary at 0, so no layer
+        // owns K/V.
+        //
+        // NOTE: deliberately no `&& firstKvSharedLayerIdx > 0` guard here — adding one
+        // makes the assistant-model boundary-at-0 case above register as "no layer is
+        // KV-shared" instead of "every layer is KV-shared", regressing SwiftLM #120.
         let firstKvSharedLayerIdx = config.numHiddenLayers - config.numKvSharedLayers
-        let isKvSharedLayer = layerIdx >= firstKvSharedLayerIdx && firstKvSharedLayerIdx > 0
+        let isKvSharedLayer = layerIdx >= firstKvSharedLayerIdx
+
         if !isKvSharedLayer {
             self._kProj.wrappedValue = Linear(dim, nKvHeads * effectiveHeadDim, bias: false)
             if !useKeqV {
                 self._vProj.wrappedValue = Linear(dim, nKvHeads * effectiveHeadDim, bias: false)
             }
         }
+
         self._oProj.wrappedValue = Linear(nHeads * effectiveHeadDim, dim, bias: false)
 
         self._qNorm.wrappedValue = RMSNorm(dimensions: effectiveHeadDim, eps: config.rmsNormEps)
@@ -411,7 +501,13 @@ private class Gemma4MLP: Module {
 
     init(_ config: Gemma4TextConfiguration, layerIdx: Int) {
         let firstKvSharedLayerIdx = config.numHiddenLayers - config.numKvSharedLayers
-        let isKvSharedLayer = layerIdx >= firstKvSharedLayerIdx && firstKvSharedLayerIdx > 0
+        // No `firstKvSharedLayerIdx > 0` clause, matching the attention site here and
+        // both sites in MLXVLM's Gemma4: with numKvSharedLayers == 0 the boundary equals
+        // numHiddenLayers so nothing is shared anyway, and for an assistant model
+        // (numHiddenLayers == numKvSharedLayers) every layer is shared. Leaving it on
+        // only this site made the two implementations disagree on MLP width in exactly
+        // that configuration.
+        let isKvSharedLayer = layerIdx >= firstKvSharedLayerIdx
         let useDoubleWide = config.useDoubleWideMlp && isKvSharedLayer
         let intermediateSize = config.intermediateSize * (useDoubleWide ? 2 : 1)
 
@@ -429,7 +525,7 @@ private class Gemma4MLP: Module {
 
 // MARK: - MoE Router + Experts (E-series)
 
-// MoE block ported from MLXVLM/Models/Gemma4.swift (ml-explore PRs #180, #228). yooz-engine.
+// MoE block ported from MLXVLM/Models/Gemma4.swift (ml-explore PRs #180, #228).
 
 private class Gemma4TextRouter: Module {
     let topKExperts: Int
@@ -469,6 +565,8 @@ private class Gemma4TextRouter: Module {
         return (topKIndices, topKWeights)
     }
 }
+
+// MARK: - MoE Experts
 
 private class Gemma4TextExperts: Module {
     @ModuleInfo(key: "switch_glu") var switchGLU: SwitchGLU
@@ -696,6 +794,9 @@ private class Gemma4TextExperts: Module {
     // KV sharing mapping: for each layer, which earlier layer provides KVs
     let previousKvs: [Int]
     let firstKvSharedLayerIdx: Int
+    
+    public var lastHiddenState: MLXArray?
+    public var hiddenStateBeforeNorm: MLXArray?
 
     init(_ config: Gemma4TextConfiguration) {
         self.config = config
@@ -816,10 +917,26 @@ private class Gemma4TextExperts: Module {
         var intermediates = [(kv: Gemma4SharedKVState?, positionOffset: RoPEOffset?)](
             repeating: (nil, nil), count: config.numHiddenLayers)
 
+        let isAssistant = (config.numKvSharedLayers == config.numHiddenLayers)
+        
         for (idx, layer) in layers.enumerated() {
-            let prevIdx = previousKvs[idx]
-            let sharedKV = intermediates[prevIdx].kv
-            let sharedPositionOffset = intermediates[prevIdx].positionOffset
+            var sharedKV: Gemma4SharedKVState? = nil
+            var sharedPositionOffset: Gemma4PositionOffset? = nil
+
+            if isAssistant, let fullCache = cache, fullCache.count > config.numHiddenLayers {
+                // Determine which layer of the main model to share KV from
+                let mainIdx = layer.layerType == "sliding_attention" ? fullCache.count - 2 : fullCache.count - 1
+                let cacheElement = fullCache[mainIdx]
+                if let c = cacheElement as? KVCacheSimple, let k = c.keys, let v = c.values {
+                    sharedKV = .regular(keys: k, values: v)
+                } else if let c = cacheElement as? RotatingKVCache, let k = c.keys, let v = c.values {
+                    sharedKV = .regular(keys: k, values: v)
+                }
+            } else {
+                let prevIdx = previousKvs[idx]
+                sharedKV = intermediates[prevIdx].kv
+                sharedPositionOffset = intermediates[prevIdx].positionOffset
+            }
 
             let mask = maskByType[layer.layerType]
             let (out, kvPair, positionOffset) = layer(
@@ -834,7 +951,10 @@ private class Gemma4TextExperts: Module {
             intermediates[idx] = (kvPair, positionOffset)
         }
 
-        return norm(h)
+        self.hiddenStateBeforeNorm = h
+        h = norm(h)
+        self.lastHiddenState = h
+        return h
     }
 }
 
@@ -843,6 +963,9 @@ private class Gemma4TextExperts: Module {
 public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
     public let vocabularySize: Int
     public let kvHeads: [Int]
+
+    public var lastHiddenState: MLXArray? { return model.lastHiddenState }
+    public var hiddenStateBeforeNorm: MLXArray? { return model.hiddenStateBeforeNorm }
 
     fileprivate let config: Gemma4TextConfiguration
     /// The text backbone, exposed at `@_spi(GemmaEncoder)` scope for client taps.
@@ -868,7 +991,31 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         } else {
             out = model.embedTokens.asLinear(out)
         }
-        return gemma4LogitSoftcap(out, config.finalLogitSoftcapping)
+        if let cap = config.finalLogitSoftcapping {
+            out = gemma4LogitSoftcap(out, cap)
+        }
+        return out
+    }
+
+
+    /// True for a k_proj/v_proj/k_norm weight belonging to a KV-shared layer, which the
+    /// model does not build. See the call site in sanitize.
+    func isVestigialSharedKVWeight(_ key: String) -> Bool {
+        guard key.contains(".self_attn.") else { return false }
+        guard key.contains(".k_proj.") || key.contains(".v_proj.") || key.contains(".k_norm.")
+        else { return false }
+        guard let range = key.range(of: #"\.layers\.(\d+)\."#, options: .regularExpression),
+            let layerIdx = Int(key[range].dropFirst(8).dropLast())
+        else { return false }
+        // Deliberately no `firstShared > 0` guard — see the matching note at the
+        // attention/MLP KV-shared-layer sites. With numKvSharedLayers == 0 the boundary
+        // equals numHiddenLayers so nothing is shared anyway; for an assistant model
+        // (numHiddenLayers == numKvSharedLayers) the boundary is 0 and every layer is
+        // shared, so a stray k_proj/v_proj/k_norm at any layer index is vestigial and
+        // must still be dropped, or model.update(verify: .all) fails on weights the
+        // (guard-free) module tree never built.
+        let firstShared = config.numHiddenLayers - config.numKvSharedLayers
+        return layerIdx >= firstShared
     }
 
     public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
@@ -880,32 +1027,35 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
         // separate gate_proj and up_proj, each shaped [numExperts, hiddenDims, inputDims].
         let firstKvSharedLayerIdx = config.numHiddenLayers - config.numKvSharedLayers
         var sanitized = [String: MLXArray]()
-        for (key, value) in weights {
-            let k = key
-            // Skip vision/audio/rotary weights
+        for (k, v) in weights {
+            // Some checkpoints ship k_proj/v_proj/k_norm for KV-shared layers even
+            // though those layers reuse an earlier layer's K/V and never project their
+            // own — gemma-4-e2b-it-4bit does (35 layers, 20 shared, weights for all 35)
+            // while gemma-4-e4b-it-4bit does not (42/18, weights only for the first 24).
+            // The config key alone therefore cannot decide whether to build the modules,
+            // so build per the config and discard the vestigial weights here; otherwise
+            // update(verify: .all) fails with "Unable to set …layers.N.self_attn.k_proj"
+            // on the checkpoints that include them (regression from #44).
+            if isVestigialSharedKVWeight(k) { continue }
+            // Skip vision/audio/rotary weights and unsupported MTP keys
             if k.contains("self_attn.rotary_emb")
                 || k.contains("input_max")
                 || k.contains("input_min")
                 || k.contains("output_max")
                 || k.contains("output_min")
-            {
-                continue
-            }
-            // Drop redundant k_proj/v_proj/k_norm for KV-shared layers: they reuse an
-            // earlier layer's K/V and own no K projection or K norm, so the module tree
-            // has none. QAT checkpoints already omit these; some (PTQ) checkpoints still
-            // ship them, and keeping them would be an unexpected weight. Dropping here
-            // makes both load against the same tree. (v_norm is parameter-free.)
-            if firstKvSharedLayerIdx > 0,
-                k.contains("self_attn.k_proj")
-                    || k.contains("self_attn.v_proj")
-                    || k.contains("self_attn.k_norm"),
-                let layerIdx = Self.decoderLayerIndex(in: k),
-                layerIdx >= firstKvSharedLayerIdx
+                || k.hasPrefix("pre_projection")
+                || k.hasPrefix("post_projection")
+                || k.hasPrefix("masked_embedding")
             {
                 continue
             }
 
+            // k_proj/v_proj/k_norm for KV-shared layers is already dropped above via
+            // isVestigialSharedKVWeight — those layers reuse an earlier layer's K/V and
+            // own no K projection or K norm, so the module tree has none, and keeping
+            // such weights would be unexpected. (v_norm is parameter-free.)
+
+            // MoE expert weight remapping: fused HF tensors → SwitchGLU layout
             // Remap .experts.down_proj -> .experts.switch_glu.down_proj.weight
             if k.hasSuffix(".experts.down_proj") {
                 sanitized[
@@ -913,29 +1063,29 @@ public class Gemma4TextModel: Module, LLMModel, KVCacheDimensionProvider {
                         of: ".experts.down_proj",
                         with: ".experts.switch_glu.down_proj.weight"
                     )
-                ] = value
+                ] = v
                 continue
             }
 
             // Remap .experts.gate_up_proj -> split into gate_proj + up_proj
             if k.hasSuffix(".experts.gate_up_proj") {
-                let mid = value.dim(-2) / 2
+                let mid = v.dim(-2) / 2
                 sanitized[
                     k.replacingOccurrences(
                         of: ".experts.gate_up_proj",
                         with: ".experts.switch_glu.gate_proj.weight"
                     )
-                ] = value[.ellipsis, ..<mid, 0...]
+                ] = v[.ellipsis, ..<mid, 0...]
                 sanitized[
                     k.replacingOccurrences(
                         of: ".experts.gate_up_proj",
                         with: ".experts.switch_glu.up_proj.weight"
                     )
-                ] = value[.ellipsis, mid..., 0...]
+                ] = v[.ellipsis, mid..., 0...]
                 continue
             }
 
-            sanitized[k] = value
+            sanitized[k] = v
         }
         return sanitized
     }
@@ -967,6 +1117,396 @@ extension Gemma4TextModel: LoRAModel {
     /// the layer itself is returned (as Gemma3Text / Qwen35 / Llama do).
     public var loraLayers: [Module] {
         model.layers
+    }
+}
+
+// MARK: - Assistant
+
+public class Gemma4AssistantModel: Module, LLMModel, DualModelMTP, KVCacheDimensionProvider {
+    public let vocabularySize: Int
+    public let kvHeads: [Int]
+
+    public let config: Gemma4TextConfiguration
+    fileprivate let model: Gemma4TextModelInner
+
+    @ModuleInfo(key: "lm_head") var lmHead: Linear?
+    
+    public var _preProjectionWeight: MLXArray?
+    public var _postProjectionWeight: MLXArray?
+    
+    public var preProjectionWeight: MLXArray? { _preProjectionWeight }
+    public var postProjectionWeight: MLXArray? { _postProjectionWeight }
+
+    /// Quantization of the checkpoint, used to dequantize the projections in
+    /// `sanitize`. Set by the model factory from `config.json`.
+    public var projectionQuantization: BaseConfiguration.PerLayerQuantization?
+
+    // Masked embedder state (centroid-based sparse logit projection)
+    var _centroidWeight: MLXArray?       // [num_centroids, hidden] — centroids linear weight
+    var _tokenOrdering: MLXArray?        // [vocab_size] int32 — canonical token ordering (ordered->canonical)
+    var _invTokenOrdering: MLXArray?     // [vocab_size] int32 — inverse token ordering (canonical->ordered)
+    var numCentroids: Int = 2048
+    var centroidTopK: Int = 32
+    var vocabSizePerCentroid: Int = 128  // vocab_size / num_centroids
+
+    // Reference to the main model so we can call it inside callMTP
+    public var mainModelRef: (any BaseLanguageModel)? = nil
+
+    public init(_ fullConfig: Gemma4Configuration) {
+        let config = fullConfig.textConfig
+        self.config = config
+        self.vocabularySize = config.vocabSize
+        self.kvHeads = (0 ..< config.numHiddenLayers).map { _ in config.numKeyValueHeads }
+        self.model = Gemma4TextModelInner(config)
+        
+        self.numCentroids = fullConfig.numCentroids ?? 2048
+        self.centroidTopK = fullConfig.centroidIntermediateTopK ?? 32
+        self.vocabSizePerCentroid = config.vocabSize / self.numCentroids
+        
+        if !config.tieWordEmbeddings {
+            self._lmHead.wrappedValue = Linear(config.hiddenSize, config.vocabSize, bias: false)
+        }
+        super.init()
+    }
+
+    /// Removes `<name>.weight` from `weights` and returns it as a dense matrix.
+    ///
+    /// The projections are applied with a plain matmul, so a quantized checkpoint
+    /// (e.g. `gemma-4-26B-A4B-it-qat-assistant-4bit`, which ships
+    /// `<name>.scales`/`.biases`) is dequantized here using the checkpoint's
+    /// quantization config. Without that config the quantized keys are left in
+    /// place, so loading fails with an explicit unhandled-keys error instead of
+    /// running on packed integer weights.
+    private func denseProjectionWeight(
+        _ name: String, from weights: inout [String: MLXArray]
+    ) -> MLXArray? {
+        guard let w = weights["\(name).weight"] else { return nil }
+        guard let scales = weights["\(name).scales"] else {
+            weights.removeValue(forKey: "\(name).weight")
+            return w
+        }
+        guard let q = projectionQuantization?.quantization(layer: name) else { return nil }
+        let dense = dequantized(
+            w, scales: scales, biases: weights["\(name).biases"],
+            groupSize: q.groupSize, bits: q.bits, mode: q.mode,
+            globalScale: weights["\(name).global_scale"])
+        for suffix in ["weight", "scales", "biases", "global_scale"] {
+            weights.removeValue(forKey: "\(name).\(suffix)")
+        }
+        return dense
+    }
+
+    public func sanitize(weights: [String: MLXArray]) -> [String: MLXArray] {
+        var sanitized = weights
+        if let w = denseProjectionWeight("pre_projection", from: &sanitized) {
+            self._preProjectionWeight = w
+        }
+        if let w = denseProjectionWeight("post_projection", from: &sanitized) {
+            self._postProjectionWeight = w
+        }
+        
+        // Load masked embedder weights for centroid-based sparse logit projection
+        if let w = weights["masked_embedding.centroids.weight"] {
+            self._centroidWeight = w
+            sanitized.removeValue(forKey: "masked_embedding.centroids.weight")
+        }
+        if let w = weights["masked_embedding.token_ordering"] {
+            self._tokenOrdering = w.asType(.int32)
+            // Precompute inverse ordering: inv[canonical_id] = ordered_position
+            // This enables O(1) conversion from ordered logits to canonical logits
+            self._invTokenOrdering = argSort(w.asType(.int32), axis: 0)
+            sanitized.removeValue(forKey: "masked_embedding.token_ordering")
+        }
+        
+        return sanitized
+    }
+
+    /// Compute logits using the centroid-based sparse masked embedder.
+    /// Matches HF Gemma4AssistantMaskedEmbedder.forward().
+    /// - hNormed: [B, 1, hidden=256]
+    /// Returns [B, 1, vocab]
+    func maskedEmbedderLogits(_ hNormed: MLXArray) -> MLXArray {
+        guard let centroidW = _centroidWeight, let tokenOrdering = _tokenOrdering else {
+            // Fallback to full projection
+            return model.embedTokens.asLinear(hNormed)
+        }
+        
+        let B = hNormed.dim(0)
+        let S = hNormed.dim(1)
+        let vocabSize = config.vocabSize
+        
+        // centroid_logits = hNormed @ centroidW.T  → [B, S, num_centroids]
+        let centroidLogits = matmul(hNormed, centroidW.T)
+        
+        // top_k_indices = argTopK(centroid_logits, k=centroidTopK) → [B, S, topK]
+        // MLX doesn't have argTopK directly; use argSort descending and take first topK
+        let sortedCentroidIdx = argSort(centroidLogits, axis: -1)  // ascending
+        let reversedIdx = sortedCentroidIdx[.ellipsis, (sortedCentroidIdx.dim(-1) - centroidTopK)...]
+        // reversedIdx is [B, S, topK] — indices of top-K centroids
+        
+        // token_ordering reshaped: [num_centroids, vocabSizePerCentroid]
+        let tokenOrderingReshaped = tokenOrdering.reshaped([numCentroids, vocabSizePerCentroid])
+        
+        // Gather canonical positions for each selected centroid
+        // For each of the topK centroid indices, gather its vocabSizePerCentroid token positions
+        // selected_canonical: [B, S, topK, vocabSizePerCentroid]
+        let topKFlat = reversedIdx.reshaped([-1])  // [B*S*topK]
+        let selectedCanonical = tokenOrderingReshaped[topKFlat]  // [B*S*topK, vocabSizePerCentroid]
+        let selectedCanonicalShaped = selectedCanonical.reshaped([B, S, centroidTopK, vocabSizePerCentroid])
+        
+        // Gather embeddings at those positions: embed_tokens.weight[canonical] → [B*S*topK*K, hidden]
+        let embedWeight = model.embedTokens.weight  // [vocab, 256]
+        let selectedFlat = selectedCanonicalShaped.reshaped([-1]).asType(.int32)  // [B*S*topK*K]
+        let selectedEmbeds = embedWeight[selectedFlat]  // [B*S*topK*K, 256]
+        let totalCandidates = centroidTopK * vocabSizePerCentroid
+        let selectedEmbedsShaped = selectedEmbeds.reshaped([B, S, totalCandidates, config.hiddenSize])
+        
+        // dot products: [B, S, 1, hidden] @ [B, S, hidden, topK*K] → [B, S, topK*K]
+        let hExpanded = hNormed.expandedDimensions(axis: -2)  // [B, S, 1, hidden]
+        let selectedLogits = matmul(hExpanded, selectedEmbedsShaped.transposed(0, 1, 3, 2)).squeezed(axis: -2)
+        // selectedLogits: [B, S, topK*K]
+        
+        // Build output tensor: fill with min - 1.0, scatter selectedLogits to canonical positions
+        let minVal = selectedLogits.min(axes: [-1], keepDims: true)  // [B, S, 1]
+        var output = broadcast(minVal - 1.0, to: [B, S, vocabSize])  // [B, S, vocab]
+        
+        // Scatter selectedLogits into output at scatterIdx positions.
+        // We use a workaround: create an index array and use scatter-add pattern.
+        // selectedLogits: [B, S, topK*K], scatterIdx: [B, S, topK*K] (token indices)
+        // For each (b,s,k): output[b, s, scatterIdx[b,s,k]] = selectedLogits[b,s,k]
+        // Use mlx scatter via the __setitem__ approach:
+        let scatterIdx2D = selectedCanonicalShaped.reshaped([B * S, totalCandidates]).asType(.int32)
+        let selectedLogits2D = selectedLogits.reshaped([B * S, totalCandidates])
+        var output2D = output.reshaped([B * S, vocabSize])
+        let rowIndices = MLXArray.arange(B * S).asType(.int32).reshaped([B * S, 1])
+        output2D[rowIndices, scatterIdx2D] = selectedLogits2D
+        output = output2D.reshaped([B, S, vocabSize])
+        
+        return output
+    }
+
+
+    public func callAsFunction(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray {
+        // The dual-model MTP path installs this assistant as the iterator's `model`, so
+        // the iterator's prefill lands here. Every assistant layer is KV-shared (the
+        // checkpoint ships no K/V projections for them) and can only run with sharedKV
+        // supplied from the trunk's cache, which is what `callMTP` does. Running the
+        // assistant standalone therefore aborts — and only for prompts long enough to
+        // make `prepare` actually forward a chunk, so short prompts hid it entirely.
+        //
+        // Prefill belongs to the trunk in any case: it is the trunk's cache being
+        // primed, and the trunk's logits the iterator samples the first token from.
+        if let mainModel = mainModelRef as? any LLMModel {
+            return mainModel(inputs, cache: cache)
+        }
+        let h = model(inputs, cache: cache)
+        if let lmHead {
+            return lmHead(h)
+        }
+        return model.embedTokens.asLinear(h)
+    }
+
+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray] {
+        guard let mainModel = mainModelRef else {
+            fatalError("mainModelRef must be set on Gemma4AssistantModel before calling callMTP")
+        }
+
+        let posOffset = cache?.first.map { gemma4CapturePositionOffset(from: $0) }
+
+        // 1. Run the main model to get main logits and backbone hidden state
+        guard let llmMain = mainModel as? any LLMModel else {
+            fatalError("mainModelRef must be an LLMModel")
+        }
+        let mainLogits = llmMain(inputs, cache: cache)
+
+        // Extract the NORMALIZED hidden state from the backbone
+        var hBackbone: MLXArray
+        if let g4m = mainModel as? Gemma4Model, let lhs = g4m.lastHiddenState {
+            hBackbone = lhs
+        } else if let g4tm = mainModel as? Gemma4TextModel, let lhs = g4tm.lastHiddenState {
+            hBackbone = lhs
+        } else {
+            fatalError("[MTP] Could not extract normalized hidden state from main model")
+        }
+
+        var allLogits = [mainLogits]
+
+        // pre_projection: [256, 3072] — expects concat(hBackbone, embedToken) both 1536-dim → 3072
+        // post_projection: [1536, 256] — maps assistant 256-dim state back to 1536 backbone dim
+
+        // For depth=0, we don't have a draft token yet — we use the LAST token from inputs as the "current" token.
+        // hBackbone[..., -1:, ...] is the hidden state after the last real token.
+        // We embed the last input token to form the first concatenation.
+        let backboneDim = hBackbone.dim(-1)  // 1536
+
+        // Get the last hidden state (the one that will predict the next token)
+        let seqLen = hBackbone.dim(1)
+        var hLast = hBackbone[0..., (seqLen-1)..<seqLen, 0...]  // [B, 1, D=1536]
+
+        let inputLen = inputs.dim(1)
+        // The assistant predicts x_{t+2} using h_t and embed(x_{t+1}).
+        // x_{t+1} is the token predicted by the main model's logits at the last position.
+        let mainLogitsLast = mainLogits[0..., -1, 0...][.newAxis]  // [B, 1, V]
+        let predictedToken = argMax(mainLogitsLast, axis: -1)      // [B, 1]
+        let lastToken = predictedToken
+        var eEmbed: MLXArray
+        if let g4tm = mainModel as? Gemma4TextModel {
+            eEmbed = g4tm.model.embedTokens(lastToken)
+            eEmbed = eEmbed * MLXArray(g4tm.model.embedScale, dtype: eEmbed.dtype)
+        } else if let g4m = mainModel as? Gemma4Model {
+            eEmbed = g4m.languageModel.model.embedTokens(lastToken)
+            eEmbed = eEmbed * MLXArray(g4m.languageModel.model.embedScale, dtype: eEmbed.dtype)
+        } else {
+            eEmbed = model.embedTokens(lastToken)
+            eEmbed = eEmbed * MLXArray(model.embedScale, dtype: eEmbed.dtype)
+        }
+
+        // The assistant uses the FIXED position of the last seen token for ALL draft steps.
+        // HF reference: position_ids = torch.tensor([[input_ids.shape[1] - 1]]) — set once, never incremented.
+        // This is (posOffset_before_main_fwd + inputLen - 1) = index of the last input token.
+        let assistantPosOffset: Gemma4PositionOffset
+        switch posOffset ?? .scalar(0) {
+        case .scalar(let off):
+            assistantPosOffset = .scalar(off + inputLen - 1)
+        case .batch(let offArr):
+            assistantPosOffset = .batch(offArr + inputLen - 1)
+        }
+
+        // Run as many depth iterations as needed for numDraftTokens + 1 (the accepted token's head)
+        // For numDraft=2 we need 2 MTP heads (depth 0 and 1 give us draft 1 and draft 2).
+        // Running only what we need avoids extra compute.
+        let mtpDepth = (mtpCaches?.count ?? 0) + 2  // fallback: 2 depths for 2 draft tokens
+
+        // The main cache doesn't change inside callMTP, so read (and dequantize) each
+        // layer's shared K/V once rather than for every depth.
+        var dequantized = [Int: KVCacheSimple]()
+        let sharedKVByLayer: [Gemma4SharedKVState?] = (0 ..< config.numHiddenLayers).map { i in
+            // Pass main model KV cache as sharedKV for cross-attention
+            var sharedKV: Gemma4SharedKVState? = nil
+            if let fullCache = cache {
+                let layerType = model.layers[i].layerType
+                // Assistant layers attend to the main model's last SWA or FA cache
+                // Full-attention layers use the last full-attention cache; SWA uses last SWA cache
+                let mainIdx = layerType == "sliding_attention" ? fullCache.count - 2 : fullCache.count - 1
+                if mainIdx >= 0 {
+                    let cacheElement = fullCache[mainIdx]
+                    if let c = cacheElement as? KVCacheSimple, let k = c.keys, let v = c.values {
+                        // Slice to valid offset (avoid zero-padded buffer positions)
+                        // Clamp to the buffer as the rotating branch does: `offset` counts
+                        // positions seen, which can outrun the allocated key length.
+                        let validLen = min(c.offset - c.compressedOffset, k.dim(2))
+                        let validK = k[0..., 0..., 0 ..< validLen, 0...]  // [B, nKVH, S, headDim]
+                        let validV = v[0..., 0..., 0 ..< validLen, 0...]
+                        sharedKV = .regular(keys: validK, values: validV)
+                    } else if let c = cacheElement as? RotatingKVCache, let k = c.keys, let v = c.values {
+                        let validLen = min(c.offset, k.dim(2))
+                        let validK = k[0..., 0..., 0 ..< validLen, 0...]
+                        let validV = v[0..., 0..., 0 ..< validLen, 0...]
+                        sharedKV = .regular(keys: validK, values: validV)
+                    } else if let c = cacheElement as? QuantizedKVCache {
+                        // kvBits quantized the main cache: dequantize its valid rows, once.
+                        let s = dequantized[mainIdx] ?? c.toUnquantized()
+                        dequantized[mainIdx] = s
+                        if let k = s.keys, let v = s.values {
+                            sharedKV = .regular(keys: k, values: v)
+                        }
+                    }
+                }
+            }
+            return sharedKV
+        }
+
+        for _ in 0 ..< mtpDepth {
+            // Step A: Concatenate token embedding + backbone hidden state → [B, 1, 3072]
+            // HF does torch.cat([last_token_embedding, last_hidden_state], dim=-1)
+            let hConcat = concatenated([eEmbed, hLast], axis: -1)  // [B, 1, 3072]
+
+            // Step B: Pre-projection → [B, 1, 256]
+            var hAssistant: MLXArray
+            if let preProjWeight = preProjectionWeight {
+                hAssistant = matmul(hConcat, preProjWeight.T)  // [B, 1, 256]
+            } else {
+                hAssistant = hConcat
+                if hAssistant.dim(-1) != config.hiddenSize {
+                    hAssistant = hAssistant[.ellipsis, ..<config.hiddenSize]
+                }
+            }
+
+            // Step C: Run all 4 assistant transformer layers
+            for i in 0 ..< config.numHiddenLayers {
+                let layer = model.layers[i]
+                
+                let sharedKV = sharedKVByLayer[i]
+                let (out, _, _) = layer(hAssistant, mask: nil, cache: nil, perLayerInput: nil, sharedKV: sharedKV, positionOffset: assistantPosOffset)
+                hAssistant = out
+            }
+
+            // Step D: Final norm
+            let hNormed = model.norm(hAssistant)  // [B, 1, 256]
+            // Step E: Compute logits.
+            // The masked embedder scatters logits at CANONICAL positions directly using token_ordering as scatter index.
+            // Output is already in canonical space — NO inv_ordering remapping needed.
+            // See: modeling_gemma4_assistant.py Gemma4AssistantMaskedEmbedder.forward() lines 79-87.
+            let logits: MLXArray
+            if _centroidWeight != nil {
+                logits = maskedEmbedderLogits(hNormed)  // [B, 1, vocab] in canonical space already
+            } else {
+                // Fallback: simple linear projection (no ordered embeddings)
+                logits = model.embedTokens.asLinear(hNormed)
+            }
+
+            // Note: MTP head logits are [B, 1, vocab] (single position, no padding needed).
+            // Evaluate.swift extracts the last position when reading from mtpResult[1...].
+
+            allLogits.append(logits)
+
+            // Step F: Post-projection → get new backbone-dim hidden state for next depth concat
+            if let postProjWeight = postProjectionWeight {
+                hLast = matmul(hNormed, postProjWeight.T)  // [B, 1, 1536]
+            } else {
+                hLast = hNormed
+                if hLast.dim(-1) != backboneDim {
+                    // Pad or slice to match backbone dim for the next iteration's concat
+                    if hLast.dim(-1) > backboneDim {
+                        hLast = hLast[.ellipsis, ..<backboneDim]
+                    } else if hLast.dim(-1) < backboneDim {
+                        let pad = MLX.zeros([hLast.dim(0), hLast.dim(1), backboneDim - hLast.dim(-1)]).asType(hLast.dtype)
+                        hLast = concatenated([hLast, pad], axis: -1)
+                    }
+                }
+            }
+
+            // Step G: The next depth's token embedding is sampled from the logits we just produced.
+            // Use greedy sampling here (temp=0 equivalent) for the chain.
+            // logits is [B, S, vocab]; take last position
+            let lastLogits = logits[0..., logits.dim(1)-1, 0...]  // [B, vocab]
+            let nextTokenScalar = argMax(lastLogits, axis: -1)  // [B]
+            // Reshape to [B, 1] for embedding
+            let nextTokenReshaped = nextTokenScalar.reshaped([1, 1])  // [1, 1] for batch=1
+            if let g4tm = mainModel as? Gemma4TextModel {
+                eEmbed = g4tm.model.embedTokens(nextTokenReshaped)  // [1, 1, 1536]
+                eEmbed = eEmbed * MLXArray(g4tm.model.embedScale, dtype: eEmbed.dtype)
+            } else if let g4m = mainModel as? Gemma4Model {
+                eEmbed = g4m.languageModel.model.embedTokens(nextTokenReshaped)  // [1, 1, 1536]
+                eEmbed = eEmbed * MLXArray(g4m.languageModel.model.embedScale, dtype: eEmbed.dtype)
+            } else {
+                eEmbed = model.embedTokens(nextTokenReshaped)
+                eEmbed = eEmbed * MLXArray(model.embedScale, dtype: eEmbed.dtype)
+            }
+            
+            // NOTE: position_ids stays FIXED — do NOT increment it between draft steps.
+            // (Matches HF SinglePositionMultiTokenCandidateGenerator.get_candidates)
+        }
+
+        return allLogits
+    }
+
+    public func makeMTPCaches(parameters: GenerateParameters?) -> [[KVCache]] {
+        return [] // Assistant does not maintain its own KV cache, it uses the main model's cache
+    }
+
+    public var loraLayers: [Module] {
+        model.layers.map { $0.selfAttn }
     }
 }
 

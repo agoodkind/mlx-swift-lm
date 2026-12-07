@@ -1289,7 +1289,7 @@ public class ChatSessionTests: XCTestCase {
         XCTAssertEqual(
             classify(ChatSessionError.kvCacheConfigurationChanged(previous: nil, requested: nil)), 2
         )
-        XCTAssertEqual(classify(Generation.chunk("text")), 0)
+        XCTAssertEqual(classify(Generation.chunk("text", tokenId: 1, logprob: 0)), 0)
         XCTAssertEqual(classify(Generation.reasoning("thought")), 4)
         XCTAssertEqual(classify(TokenGeneration.token(1)), 0)
 

@@ -260,6 +260,7 @@ public struct UserInput {
         public enum Source {
             case url(URL)
             case array(MLXArray)
+            case data(Data, format: String)
         }
 
         public var source: Source
@@ -274,6 +275,10 @@ public struct UserInput {
 
         public static func array(_ array: MLXArray) -> Self {
             Self(source: .array(array))
+        }
+
+        public static func data(_ data: Data, format: String) -> Self {
+            Self(source: .data(data, format: format))
         }
 
         // See also UserInput+Audio
@@ -397,15 +402,15 @@ public struct UserInput {
                 // no action
                 break
             case .chat(let messages):
-                // rebuild images & videos
+                // rebuild images, videos, and audio
                 self.images = messages.reduce(into: []) { result, message in
                     result.append(contentsOf: message.images)
                 }
                 self.videos = messages.reduce(into: []) { result, message in
                     result.append(contentsOf: message.videos)
                 }
-                self.audios = messages.reduce(into: []) { result, message in
-                    result.append(contentsOf: message.audios)
+                self.audio = messages.reduce(into: []) { result, message in
+                    result.append(contentsOf: message.audio)
                 }
             }
         }
@@ -417,17 +422,22 @@ public struct UserInput {
     /// collect the images from the chat messages, otherwise these are the stored images with the ``UserInput``.
     public var images = [Image]()
 
-    /// The images associated with the `UserInput`.
+    /// The videos associated with the `UserInput`.
     ///
     /// If the ``prompt-swift.property`` is a ``Prompt-swift.enum/chat(_:)`` this will
     /// collect the videos from the chat messages, otherwise these are the stored videos with the ``UserInput``.
     public var videos = [Video]()
 
-    /// The audios associated with the `UserInput`.
+    /// The audio associated with the `UserInput`.
     ///
     /// If the ``prompt-swift.property`` is a ``Prompt-swift.enum/chat(_:)`` this will
-    /// collect the audios from the chat messages, otherwise these are the stored audios with the ``UserInput``.
-    public var audios = [Audio]()
+    /// collect the audio from the chat messages, otherwise these are the stored audio with the ``UserInput``.
+    public var audio = [Audio]()
+
+    public var audios: [Audio] {
+        get { audio }
+        set { audio = newValue }
+    }
 
     public var tools: [ToolSpec]?
 
@@ -448,20 +458,20 @@ public struct UserInput {
     /// - ``Prompt-swift.enum/text(_:)``
     /// - ``init(chat:processing:tools:additionalContext:)``
     public init(
-        prompt: String,
-        images: [Image] = [Image](),
-        videos: [Video] = [Video](),
+        prompt: String, images: [Image] = [Image](), videos: [Video] = [Video](),
+        audio: [Audio] = [Audio](),
         audios: [Audio] = [Audio](),
         tools: [ToolSpec]? = nil,
         additionalContext: [String: any Sendable]? = nil
     ) {
+        let allAudio = audio + audios
         self.prompt = .chat([
-            .user(prompt, images: images, videos: videos, audios: audios)
+            .user(prompt, images: images, videos: videos, audio: allAudio)
         ])
         // note: prompt.didSet is not triggered in init
         self.images = images
         self.videos = videos
-        self.audios = audios
+        self.audio = allAudio
         self.tools = tools
         self.additionalContext = additionalContext
     }
@@ -502,9 +512,8 @@ public struct UserInput {
     /// - ``Prompt-swift.enum/text(_:)``
     /// - ``init(chat:processing:tools:additionalContext:)``
     public init(
-        messages: [Message],
-        images: [Image] = [Image](),
-        videos: [Video] = [Video](),
+        messages: [Message], images: [Image] = [Image](), videos: [Video] = [Video](),
+        audio: [Audio] = [Audio](),
         audios: [Audio] = [Audio](),
         tools: [ToolSpec]? = nil,
         additionalContext: [String: any Sendable]? = nil
@@ -512,7 +521,7 @@ public struct UserInput {
         self.prompt = .messages(messages)
         self.images = images
         self.videos = videos
-        self.audios = audios
+        self.audio = audio + audios
         self.tools = tools
         self.additionalContext = additionalContext
     }
@@ -555,8 +564,8 @@ public struct UserInput {
         self.videos = chat.reduce(into: []) { result, message in
             result.append(contentsOf: message.videos)
         }
-        self.audios = chat.reduce(into: []) { result, message in
-            result.append(contentsOf: message.audios)
+        self.audio = chat.reduce(into: []) { result, message in
+            result.append(contentsOf: message.audio)
         }
 
         self.processing = processing
@@ -584,6 +593,7 @@ public struct UserInput {
         prompt: Prompt,
         images: [Image] = [Image](),
         videos: [Video] = [Video](),
+        audio: [Audio] = [Audio](),
         audios: [Audio] = [Audio](),
         processing: Processing = .init(),
         tools: [ToolSpec]? = nil, additionalContext: [String: any Sendable]? = nil
@@ -594,17 +604,11 @@ public struct UserInput {
         case .text, .messages:
             self.images = images
             self.videos = videos
-            self.audios = audios
+            self.audio = audio + audios
         case .chat(let messages):
-            self.images = messages.reduce(into: []) { result, message in
-                result.append(contentsOf: message.images)
-            }
-            self.videos = messages.reduce(into: []) { result, message in
-                result.append(contentsOf: message.videos)
-            }
-            self.audios = messages.reduce(into: []) { result, message in
-                result.append(contentsOf: message.audios)
-            }
+            self.images = messages.flatMap(\.images)
+            self.videos = messages.flatMap(\.videos)
+            self.audio = messages.flatMap(\.audio)
         }
         self.processing = processing
         self.tools = tools

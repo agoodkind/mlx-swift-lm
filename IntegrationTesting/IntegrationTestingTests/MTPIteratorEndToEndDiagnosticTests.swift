@@ -168,7 +168,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         var text = ""
         for await event in stream {
             switch event {
-            case .chunk(let chunk):
+            case .chunk(let chunk, _, _):
                 text += chunk
             case .toolCall, .rejectedToolCall, .reasoning, .steering:
                 break
@@ -389,7 +389,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         var mtpText = ""
         for await event in mtpStream {
             switch event {
-            case .chunk(let chunk): mtpText += chunk
+            case .chunk(let chunk, _, _): mtpText += chunk
             case .toolCall, .rejectedToolCall, .reasoning, .steering: break
             case .info(let i): mtpInfo = i
             }
@@ -403,7 +403,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         )
         var baselineText = ""
         for await event in baselineStream {
-            if case .chunk(let chunk) = event { baselineText += chunk }
+            if case .chunk(let chunk, _, _) = event { baselineText += chunk }
         }
 
         guard let mtpInfo else {
@@ -513,7 +513,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         var mtpText = ""
         for await event in mtpStream {
             switch event {
-            case .chunk(let chunk): mtpText += chunk
+            case .chunk(let chunk, _, _): mtpText += chunk
             case .toolCall, .rejectedToolCall, .reasoning, .steering: break
             case .info(let i): mtpInfo = i
             }
@@ -529,7 +529,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         var baselineText = ""
         for await event in baselineStream {
             switch event {
-            case .chunk(let chunk): baselineText += chunk
+            case .chunk(let chunk, _, _): baselineText += chunk
             case .toolCall, .rejectedToolCall, .reasoning, .steering: break
             case .info(let i): baselineInfo = i
             }
@@ -638,7 +638,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         )
         var textA = ""
         for await event in streamA {
-            if case .chunk(let chunk) = event { textA += chunk }
+            if case .chunk(let chunk, _, _) = event { textA += chunk }
         }
 
         // Second baseline run against the same context.
@@ -649,7 +649,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         )
         var textB = ""
         for await event in streamB {
-            if case .chunk(let chunk) = event { textB += chunk }
+            if case .chunk(let chunk, _, _) = event { textB += chunk }
         }
 
         print(
@@ -710,7 +710,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         var text = ""
         for await event in stream {
             switch event {
-            case .chunk(let chunk): text += chunk
+            case .chunk(let chunk, _, _): text += chunk
             case .toolCall, .rejectedToolCall, .reasoning, .steering: break
             case .info(let completionInfo): info = completionInfo
             }
@@ -943,7 +943,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         var mtpText = ""
         for await event in mtpStream {
             switch event {
-            case .chunk(let chunk): mtpText += chunk
+            case .chunk(let chunk, _, _): mtpText += chunk
             case .toolCall, .rejectedToolCall, .reasoning, .steering: break
             case .info(let i): mtpInfo = i
             }
@@ -957,7 +957,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         )
         var baselineText = ""
         for await event in baselineStream {
-            if case .chunk(let chunk) = event { baselineText += chunk }
+            if case .chunk(let chunk, _, _) = event { baselineText += chunk }
         }
 
         guard let mtpInfo else {
@@ -1021,7 +1021,7 @@ extension ModelLoadingSuite.MTPIteratorEndToEndDiagnosticTests {
         var text = ""
         for await event in stream {
             switch event {
-            case .chunk(let chunk): text += chunk
+            case .chunk(let chunk, _, _): text += chunk
             case .toolCall, .rejectedToolCall, .reasoning, .steering: break
             case .info(let completionInfo): info = completionInfo
             }

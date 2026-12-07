@@ -216,14 +216,18 @@ public struct LMInput {
         }
     }
 
-    /// Representation of prepared audio features.
+    /// Representation of prepared input audio.
     public struct ProcessedAudio {
         public let features: MLXArray
         public let mask: MLXArray?
+        public let seqLengths: [Int]?
 
-        public init(features: MLXArray, mask: MLXArray? = nil) {
+        public init(
+            features: MLXArray, mask: MLXArray? = nil, seqLengths: [Int]? = nil
+        ) {
             self.features = features
             self.mask = mask
+            self.seqLengths = seqLengths
         }
 
         public init(samples: MLXArray) {
@@ -236,10 +240,10 @@ public struct LMInput {
     }
 
     public init(
-        text: LMInput.Text,
-        image: LMInput.ProcessedImage? = nil,
-        video: LMInput.ProcessedVideo? = nil,
-        audio: LMInput.ProcessedAudio? = nil
+        text: Text,
+        image: ProcessedImage? = nil,
+        video: ProcessedVideo? = nil,
+        audio: ProcessedAudio? = nil
     ) {
         self.init(
             text: text,
@@ -610,12 +614,7 @@ extension LanguageModel where Self: KVCacheDimensionProvider {
     // ``LanguageModel`` implementation classifies the caches ``newCache`` builds.
 }
 
-/// Optional capability for language models whose forward pass is a final-hidden-state
-/// stack followed by a vocabulary projection.
-///
-/// Callers can select positions before projecting, for example to score only the last
-/// token of each row. The model keeps ownership of normalization, masking, and the cache;
-/// pass ragged batches through ``withPreparedCache(_:lengths:_:)`` as for any forward pass.
+/// Separate final hidden state computation from vocabulary projection.
 package protocol HiddenStateLanguageModel: LanguageModel {
     /// Returns final, normalized hidden states `[batch, sequence, hidden]`.
     func hiddenStates(_ inputs: MLXArray, cache: [KVCache]?) -> MLXArray
@@ -625,4 +624,47 @@ package protocol HiddenStateLanguageModel: LanguageModel {
     /// Include any logit scaling or soft-capping, so that projecting all positions gives the
     /// same logits as ``LanguageModel/callAsFunction(_:cache:)``.
     func projectLogits(_ hiddenStates: MLXArray) -> MLXArray
+}
+
+/// Interface for Language Models that support Multi-Token Prediction (MTP) for speculative decoding.
+public protocol MTPLanguageModel: LanguageModel {
+    /// Returns logits from the model's main trunk **and** each MTP head in a single pass.
+    ///
+    /// - Parameters:
+    ///   - inputs: Token input IDs  [B, S]
+    ///   - cache: Main model KV cache (one entry per main layer)
+    ///   - mtpCaches: Per-depth MTP head KV caches (one `[KVCache]` per MTP head).
+    ///     **Persisted across speculation rounds** to prevent recursive depth collapse
+    ///     (the key insight from the MTPLX analysis: vLLM persists MTP KV history;
+    ///     resetting per cycle causes acceptance to collapse from 91% → 17% at depth 5).
+    /// - Returns: `[main_logits, mtp_0_logits, mtp_1_logits, …]`
+    func callMTP(_ inputs: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray]
+
+    /// Initialize per-depth caches for the MTP heads.
+    ///
+    /// - Parameter parameters: The generation parameters.
+    /// - Returns: An array of caches, one for each MTP depth.
+    func makeMTPCaches(parameters: GenerateParameters?) -> [[KVCache]]
+}
+
+/// A protocol for MTP language models that act as independent draft models but require a reference to the main model (e.g. Gemma 4 Assistant).
+public protocol DualModelMTP: MTPLanguageModel {
+    var mainModelRef: (any BaseLanguageModel)? { get set }
+}
+
+extension MTPLanguageModel {
+    /// Default: call the two-argument overload with no MTP caches.
+    /// Models that don't override `makeMTPCaches` get a zero-element array.
+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?, mtpCaches: [[KVCache]]?) -> [MLXArray] {
+        callMTP(inputs, cache: cache)
+    }
+
+    /// Shim for backward compat — calls the three-argument form with nil mtpCaches.
+    public func callMTP(_ inputs: MLXArray, cache: [KVCache]?) -> [MLXArray] {
+        callMTP(inputs, cache: cache, mtpCaches: nil)
+    }
+
+    public func makeMTPCaches(parameters: GenerateParameters?) -> [[KVCache]] {
+        return []  // Default: no persistent MTP caches
+    }
 }

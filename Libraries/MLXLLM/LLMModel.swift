@@ -4,6 +4,9 @@ import Foundation
 import MLX
 import MLXLMCommon
 
+/// Reports completed prompt positions to the SwiftLM server.
+public nonisolated(unsafe) var activePrefillProgressHook: ((Int, Int) -> Void)? = nil
+
 /// Marker protocol for LLMModels
 public protocol LLMModel: LanguageModel, LoRAModel {
 
@@ -50,6 +53,7 @@ extension LLMModel {
                 let output = self(input, cache: cache.isEmpty ? nil : cache, state: state)
                 state = output.state
                 asyncEval(cache)
+                activePrefillProgressHook?(range.upperBound, total)
             }
 
             // Single sync after the loop to flush any remaining async work.

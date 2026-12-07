@@ -112,6 +112,56 @@ package func usesPlainAttentionCacheRoute(_ cache: KVCache) -> Bool {
         && !(cache is KVCacheAttentionProtocol)
 }
 
+private func restoredAttentionHistory(
+    cache: KVCache, keys: MLXArray, values: MLXArray
+) -> (MLXArray, MLXArray) {
+    var fullKeys = keys
+    var fullValues = values
+    if let kvCache = cache as? KVCacheSimple,
+        let pk = kvCache.polarKeys,
+        let pv = kvCache.polarValues,
+        kvCache.compressedOffset > 0
+    {
+        let historyK = MLXFast.turboDecodeK(packed: pk).asType(keys.dtype)
+        let historyV = MLXFast.turboDecodeV(packed: pv).asType(values.dtype)
+        var mergedK = historyK
+        var mergedV = historyV
+        if kvCache.turboSplitHeads {
+            let B = historyK.dim(0)
+            let H2 = historyK.dim(1)
+            let T = historyK.dim(2)
+            mergedK = historyK.reshaped(B, H2 / 2, T, 512)
+            mergedV = historyV.reshaped(B, H2 / 2, T, 512)
+        }
+        fullKeys = concatenated([mergedK, keys], axis: 2)
+        fullValues = concatenated([mergedV, values], axis: 2)
+    }
+
+    return (fullKeys, fullValues)
+}
+
+private func regularAttention(
+    queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
+    mask: MLXFast.ScaledDotProductAttentionMaskMode
+) -> MLXArray {
+    let mask = attentionMask(mask, sequenceLength: keys.dim(2))
+    return MLXFast.scaledDotProductAttention(
+        queries: queries, keys: keys, values: values, scale: scale, mask: mask)
+}
+
+private func attentionMask(
+    _ mask: MLXFast.ScaledDotProductAttentionMaskMode, sequenceLength: Int
+) -> MLXFast.ScaledDotProductAttentionMaskMode {
+    guard case .array(let customMask) = mask, customMask.dim(-1) > sequenceLength else {
+        return mask
+    }
+    switch customMask.ndim {
+    case 2: return .array(customMask[0..., ..<sequenceLength])
+    case 4: return .array(customMask[0..., 0..., 0..., ..<sequenceLength])
+    default: preconditionFailure("Unsupported mask dimensionality: \(customMask.ndim)")
+    }
+}
+
 /// Attention utilities that match Python mlx-lm's interface
 ///
 /// This provides a single function that automatically routes to quantized or regular
@@ -146,84 +196,6 @@ package func usesPlainAttentionCacheRoute(_ cache: KVCache) -> Bool {
 ///   - scale: Attention scale factor
 ///   - mask: Attention mask
 /// - Returns: Attention output [B, nHeads, L, D]
-/// Fallback for scaledDotProductAttention when running on a CPU device
-private func fallbackScaledDotProductAttention(
-    queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
-    mask: MLXFast.ScaledDotProductAttentionMaskMode
-) -> MLXArray {
-    // Handle Grouped Query Attention (GQA) / Multi-Query Attention (MQA)
-    var k = keys
-    var v = values
-    let qHeads = queries.dim(1)
-    let kHeads = keys.dim(1)
-    if qHeads > kHeads {
-        let repeats = qHeads / kHeads
-        k = MLX.repeated(k, count: repeats, axis: 1)
-        v = MLX.repeated(v, count: repeats, axis: 1)
-    }
-
-    var scores = (queries * scale).matmul(k.transposed(0, 1, 3, 2))
-    if let maskArray = mask.mask {
-        scores = scores + maskArray
-    }
-    let softMaxScores = MLX.softmax(scores.asType(.float32), axis: -1).asType(scores.dtype)
-    return matmul(softMaxScores, v)
-}
-
-private func restoredAttentionHistory(
-    cache: KVCache, keys: MLXArray, values: MLXArray
-) -> (MLXArray, MLXArray) {
-    var fullKeys = keys
-    var fullValues = values
-    if let kvCache = cache as? KVCacheSimple,
-        let pk = kvCache.polarKeys,
-        let pv = kvCache.polarValues,
-        kvCache.compressedOffset > 0
-    {
-        let historyK = MLXFast.turboDecodeK(packed: pk).asType(keys.dtype)
-        let historyV = MLXFast.turboDecodeV(packed: pv).asType(values.dtype)
-        var mergedK = historyK
-        var mergedV = historyV
-        if kvCache.turboSplitHeads {
-            let B = historyK.dim(0)
-            let H2 = historyK.dim(1)
-            let T = historyK.dim(2)
-            mergedK = historyK.reshaped(B, H2 / 2, T, 512)
-            mergedV = historyV.reshaped(B, H2 / 2, T, 512)
-        }
-        fullKeys = concatenated([mergedK, keys], axis: 2)
-        fullValues = concatenated([mergedV, values], axis: 2)
-    }
-
-    return (fullKeys, fullValues)
-}
-
-private func regularAttention(
-    queries: MLXArray, keys: MLXArray, values: MLXArray, scale: Float,
-    mask: MLXFast.ScaledDotProductAttentionMaskMode
-) -> MLXArray {
-    let mask = attentionMask(mask, sequenceLength: keys.dim(2))
-    if Device.defaultDevice().deviceType == .cpu {
-        return fallbackScaledDotProductAttention(
-            queries: queries, keys: keys, values: values, scale: scale, mask: mask)
-    }
-    return MLXFast.scaledDotProductAttention(
-        queries: queries, keys: keys, values: values, scale: scale, mask: mask)
-}
-
-private func attentionMask(
-    _ mask: MLXFast.ScaledDotProductAttentionMaskMode, sequenceLength: Int
-) -> MLXFast.ScaledDotProductAttentionMaskMode {
-    guard case .array(let customMask) = mask, customMask.dim(-1) > sequenceLength else {
-        return mask
-    }
-    switch customMask.ndim {
-    case 2: return .array(customMask[0..., ..<sequenceLength])
-    case 4: return .array(customMask[0..., 0..., 0..., ..<sequenceLength])
-    default: preconditionFailure("Unsupported mask dimensionality: \(customMask.ndim)")
-    }
-}
-
 public func attentionWithCacheUpdate(
     queries: MLXArray,
     keys: MLXArray,

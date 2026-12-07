@@ -29,13 +29,13 @@ import MLXNN
 
 private let kRMSEps: Float = 1e-6
 
-private let _addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLXLMCommon.compile(
+private let _addRMSNorm: @Sendable (MLXArray, MLXArray, MLXArray) -> MLXArray = MLX.compile(
     shapeless: true
 ) { residual, x, weight in
     residual + MLXFast.rmsNorm(x, weight: weight, eps: kRMSEps)
 }
 
-private let _geluMul: @Sendable (MLXArray, MLXArray) -> MLXArray = MLXLMCommon.compile(
+private let _geluMul: @Sendable (MLXArray, MLXArray) -> MLXArray = MLX.compile(
     shapeless: true
 ) { gate, other in
     geluApproximate(gate) * other

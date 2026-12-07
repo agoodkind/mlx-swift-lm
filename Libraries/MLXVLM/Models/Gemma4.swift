@@ -1415,7 +1415,6 @@ public final class Gemma4: Module, VLMModel, KVCacheDimensionProvider, Streamabl
     @ModuleInfo(key: "embed_audio") private var embedAudio: Gemma4MultimodalEmbedder?
 
     public let config: Gemma4Configuration
-    public var suppressedTokenIds: Set<Int>
 
     public var vocabularySize: Int { config.vocabularySize }
     public var kvHeads: [Int] { languageModel.kvHeads }

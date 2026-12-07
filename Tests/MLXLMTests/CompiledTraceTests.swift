@@ -168,7 +168,7 @@ final class CompiledTraceTests: XCTestCase {
     }
 
     func testCompileRunsBodyWithoutState() {
-        let f = MLXLMCommon.compile(shapeless: true) { (a: MLXArray, b: MLXArray) in a * b + 1 }
+        let f = MLX.compile(shapeless: true) { (a: MLXArray, b: MLXArray) in a * b + 1 }
         XCTAssertEqual(value(f(MLXArray([Float(2)]), MLXArray([Float(3)]))), 7)
     }
 }
